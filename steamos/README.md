@@ -73,7 +73,19 @@ git rebase --onto <new-tag> 2.26.0 steamos     # resolve conflicts, git rebase -
 
 Changes are picked up the next time Live TV checks its sources (app start or a server reconnect).
 
-## Sharing with someone else
+## Releases (for everyone else)
+
+`.github/workflows/steamos-release.yml` runs daily, whenever the patches change, and on demand
+(Actions → steamos release → Run workflow). When upstream has a release that isn't built yet,
+or the patches changed, it runs `plezy-plus build`, wraps the result with upstream's own
+AppImage script (update information pointing at this repo), and publishes
+`<upstream>-steamos.<n>` with the AppImage, its `.zsync`, a tarball and `SHA256SUMS`.
+Release notes come from `steamos/release-notes.md`. Gear Lever and AppImageUpdate see each new release.
+
+GitHub pauses scheduled workflows after 60 days with no commits. If that happens, re-enable it
+from the Actions tab.
+
+## Sharing a local build
 
 `plezy-plus package` writes `~/.local/share/plezy-plus/dist/plezy-plus-<version>-linux-x64.tar.gz`
 (the app folder only: no settings, logins or IPTV sources). They unpack it, run `Plezy/plezy.sh`

@@ -8,6 +8,10 @@
 > - **IPTV in Live TV**: M3U/XMLTV playlists and Xtream Codes accounts (Settings → Connections → IPTV), groups, Up/Down zapping, and a TiviMate-style channel banner
 > - a sidebar fix for gamescope's parked cursor
 >
+> **Download:** the [latest release](https://github.com/miibrito92/plezy-steamos/releases/latest) has an AppImage.
+> Open it with [Gear Lever](https://flathub.org/apps/it.mijorus.gearlever) to install it and get updates without a terminal.
+> The release notes cover adding it to Steam and setting up IPTV.
+>
 > The changes are the commits on the `steamos` branch. [`steamos/`](steamos/) holds the updater that
 > rebuilds every new upstream release with them applied. Linux x64 only.
 

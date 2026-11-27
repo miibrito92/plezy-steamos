@@ -12,6 +12,8 @@ launches it. Anything that fails leaves the installed version untouched.
   plezy-plus update --version 2.26.0
   plezy-plus rollback          swap back to the previous installed build
   plezy-plus package           write the installed build as a .tar.gz to share
+  plezy-plus build --out DIR   build without installing (used by the release workflow)
+  plezy-plus digest            fingerprint of the patches and build flags
 """
 from __future__ import annotations
 
@@ -42,6 +44,10 @@ ASSET = "plezy-linux-x64.tar.gz"
 NINJA_URL = "https://github.com/ninja-build/ninja/releases/download/v1.13.1/ninja-linux.zip"
 # A string only the Game Mode patch adds; its absence means the build lost the fix.
 FALLBACK_MARKER = b"falling back to the Flutter-texture path"
+# What upstream's Linux release builds pass, minus its own crash reporting and
+# update check (those point at upstream). SUPPORTER_MODE=unlocked keeps the
+# themes and app icons the official Linux build ships with.
+DART_DEFINES = ["--dart-define=SUPPORTER_MODE=unlocked", "--dart-define=ENABLE_DONATIONS=true"]
 
 
 class Failure(Exception):
@@ -93,6 +99,7 @@ def patches_digest() -> str:
     for p in sorted(PATCHES.glob("*.patch")):
         h.update(p.name.encode())
         h.update(p.read_bytes())
+    h.update(" ".join(DART_DEFINES).encode())
     return h.hexdigest()[:16]
 
 
@@ -254,7 +261,9 @@ def build(version: str, logf: Path) -> Path:
     shutil.rmtree(SRC / "build/linux", ignore_errors=True)
     log(f"building {version} (a few minutes)")
     run(["flutter", "pub", "get", "--enforce-lockfile", "--no-example"], cwd=SRC, env=env, logfile=logf)
-    run(["flutter", "build", "linux", "--release"], cwd=SRC, env=env, logfile=logf)
+    commit = run(["git", "rev-parse", "HEAD"], cwd=SRC).stdout.strip()
+    run(["flutter", "build", "linux", "--release", *DART_DEFINES, f"--dart-define=GIT_COMMIT={commit}"],
+        cwd=SRC, env=env, logfile=logf)
 
     # The official package plus our two rebuilt files: the runner (native video code)
     # and libapp.so (the compiled Dart app). Every bundled library stays official.
@@ -385,6 +394,36 @@ def cmd_package(args) -> int:
     return 0
 
 
+def cmd_digest(_args) -> int:
+    print(patches_digest())
+    return 0
+
+
+def cmd_build(args) -> int:
+    WORK.mkdir(parents=True, exist_ok=True)
+    logf = WORK / "logs" / f"build-{time.strftime('%Y%m%d-%H%M%S')}.log"
+    logf.parent.mkdir(parents=True, exist_ok=True)
+    version = args.version or latest_release()
+    out = Path(args.out).expanduser().resolve()
+    log(f"building Plezy {version} into {out} (log: {logf})")
+    try:
+        checkout(version, logf)
+        stage = build(version, logf)
+        verify(stage, version)
+    except Failure as e:
+        log(f"FAILED: {e}")
+        if args.print_log:
+            print(logf.read_text()[-20000:])
+        return 1
+    shutil.rmtree(out, ignore_errors=True)
+    shutil.copytree(stage, out, symlinks=True)
+    (out / MARKER).write_text(json.dumps({"version": version.lstrip("v"), "patches": patches_digest(),
+                                          "built": time.strftime("%Y-%m-%d %H:%M"),
+                                          "source": f"{UPSTREAM}/releases/tag/{version}"}, indent=1))
+    log(f"built Plezy {version} (patched) in {out}")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(prog="plezy-plus", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -396,8 +435,14 @@ def main() -> int:
     sub.add_parser("rollback")
     pk = sub.add_parser("package")
     pk.add_argument("--out", help="output folder (default ~/.local/share/plezy-plus/dist)")
+    b = sub.add_parser("build")
+    b.add_argument("--version", help="release tag to build (default: latest)")
+    b.add_argument("--out", required=True, help="folder to write the finished app to")
+    b.add_argument("--print-log", action="store_true", help="print the build log on failure")
+    sub.add_parser("digest")
     args = ap.parse_args()
-    return {"status": cmd_status, "update": cmd_update, "rollback": cmd_rollback, "package": cmd_package}[args.cmd](args)
+    return {"status": cmd_status, "update": cmd_update, "rollback": cmd_rollback, "package": cmd_package,
+            "build": cmd_build, "digest": cmd_digest}[args.cmd](args)
 
 
 if __name__ == "__main__":
