@@ -188,9 +188,11 @@ def pkgconfig_path(prefix: Path) -> str:
     # matter for static linking, but Arch's pkg-config refuses to report mpv without
     # them, so missing ones get an empty stub.
     for _ in range(10):
-        p = subprocess.run(["pkg-config", "--libs", "mpv"], env={**os.environ, "PKG_CONFIG_PATH": path},
-                           capture_output=True, text=True)
-        missing = re.findall(r"Package '([^']+)', required by", p.stderr)
+        # --cflags as well as --libs: that is what CMake asks, and on some
+        # pkg-config versions only --cflags walks the private requirements.
+        p = subprocess.run(["pkg-config", "--print-errors", "--cflags", "--libs", "mpv"],
+                           env={**os.environ, "PKG_CONFIG_PATH": path}, capture_output=True, text=True)
+        missing = re.findall(r"Package '([^']+)',? required by", p.stderr)
         if p.returncode == 0:
             return path
         if not missing:
