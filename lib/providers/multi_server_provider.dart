@@ -4,6 +4,7 @@ import '../media/ids.dart';
 
 import 'package:flutter/foundation.dart';
 
+import '../iptv/iptv_client.dart';
 import '../media/media_server_client.dart';
 import '../models/livetv_dvr.dart';
 import '../mixins/disposable_change_notifier_mixin.dart';
@@ -190,7 +191,7 @@ class MultiServerProvider extends ChangeNotifier with DisposableChangeNotifierMi
   DataAggregationService get aggregationService => _aggregationService;
 
   MediaServerClient? getClientForServer(ServerId serverId) {
-    return _serverManager.getClient(serverId);
+    return IptvRegistry.instance.clientFor(serverId) ?? _serverManager.getClient(serverId);
   }
 
   /// Get the [PlexClient] for a server, or `null` if the server is Jellyfin
@@ -333,6 +334,14 @@ class MultiServerProvider extends ChangeNotifier with DisposableChangeNotifierMi
     final visibleLiveTvServers = newLiveTvServers
         .where((s) => _serverManager.isServerVisible(ServerId(s.serverId)))
         .toList();
+    // IPTV playlists (plezy-plus): one Live TV entry per playlist group.
+    try {
+      for (final e in await IptvRegistry.instance.liveTvEntries()) {
+        visibleLiveTvServers.add(LiveTvServerInfo(serverId: e.serverId, dvrKey: e.dvrKey, lineup: e.lineup));
+      }
+    } catch (e) {
+      appLogger.w('IPTV: could not list sources', error: e);
+    }
 
     final hadLiveTv = _hasLiveTv;
     final oldServerIds = _liveTvServers.map((s) => '${s.serverId}\u0000${s.dvrKey}').toSet();
