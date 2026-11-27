@@ -1,0 +1,38 @@
+From f30d4d6ae82ad3c98659573d2395445e52ac057d Mon Sep 17 00:00:00 2001
+From: miibrito92 <43927953+miibrito92@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 16:25:12 +0000
+Subject: [PATCH 2/6] fix(sidebar): open on pointer movement, not on a resting
+ pointer
+
+In Steam Game Mode gamescope parks its hidden cursor at the left edge, so
+the rail received an enter event at launch and opened as a floating panel
+over the home screen until the mouse was moved away. Expanding on hover
+movement keeps mouse behaviour the same while ignoring a pointer that is
+just sitting there.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ lib/widgets/side_navigation_rail.dart | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/lib/widgets/side_navigation_rail.dart b/lib/widgets/side_navigation_rail.dart
+index c3eb0fa18..6b5bbdb78 100644
+--- a/lib/widgets/side_navigation_rail.dart
++++ b/lib/widgets/side_navigation_rail.dart
+@@ -948,7 +948,12 @@ class SideNavigationRailState extends State<SideNavigationRail> with MountedSetS
+           },
+           child: MouseRegion(
+             cursor: isCollapsed ? SystemMouseCursors.click : MouseCursor.defer,
+-            onEnter: (_) => _onHoverEnter(),
++            // Expand on real pointer movement only. A pointer that is merely
++            // resting over the rail when it appears (gamescope parks its hidden
++            // cursor at the left edge in Steam Game Mode) must not open it.
++            onHover: (event) {
++              if (event.delta != Offset.zero) _onHoverEnter();
++            },
+             onExit: (_) => _onHoverExit(),
+             child: GestureDetector(
+               behavior: HitTestBehavior.opaque,
+-- 
+2.56.1
+

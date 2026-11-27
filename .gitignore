@@ -75,3 +75,6 @@ maestro/**/*.png
 
 server/deploy.sh
 server/Caddyfile
+
+# plezy-steamos updater
+steamos/__pycache__/

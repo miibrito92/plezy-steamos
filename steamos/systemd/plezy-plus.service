@@ -1,0 +1,10 @@
+[Unit]
+Description=Build and install the latest Plezy with local patches (plezy-plus)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/Projects/plezy-steamos/steamos/plezy-plus update
+Nice=15
+IOSchedulingClass=idle

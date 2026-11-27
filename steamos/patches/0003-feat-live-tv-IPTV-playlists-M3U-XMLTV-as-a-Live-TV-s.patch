@@ -1,0 +1,993 @@
+From 4ced2456651671a98f0c9d51373123dd8767f9b2 Mon Sep 17 00:00:00 2001
+From: miibrito92 <43927953+miibrito92@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 16:25:12 +0000
+Subject: [PATCH 3/6] feat(live-tv): IPTV playlists (M3U + XMLTV) as a Live TV
+ source
+
+Sources come from ~/.config/plezy-plus/iptv.json (local paths or URLs).
+Each source is a Live-TV-only MediaServerClient kept out of the server
+manager, so libraries, search and home never see it; MultiServerProvider
+adds one Live TV entry per playlist group, which makes the guide show the
+groups as sections, and resolves its id for playback.
+
+- Parsing runs in a background isolate; files are reloaded when they change
+  (URLs at most hourly).
+- Streams play the provider URL directly: no session to negotiate or
+  release, and a zap replaces the file in mpv, which closes the previous
+  connection (single-connection subscriptions).
+- Local logo files are served to the image loader over loopback, limited to
+  the files the playlist names.
+- Favorites are stored locally per source.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ lib/iptv/iptv_client.dart                | 537 +++++++++++++++++++++++
+ lib/iptv/iptv_parsers.dart               | 209 +++++++++
+ lib/providers/multi_server_provider.dart |  11 +-
+ test/iptv/iptv_test.dart                 | 158 +++++++
+ 4 files changed, 914 insertions(+), 1 deletion(-)
+ create mode 100644 lib/iptv/iptv_client.dart
+ create mode 100644 lib/iptv/iptv_parsers.dart
+ create mode 100644 test/iptv/iptv_test.dart
+
+diff --git a/lib/iptv/iptv_client.dart b/lib/iptv/iptv_client.dart
+new file mode 100644
+index 000000000..441d7ff9a
+--- /dev/null
++++ b/lib/iptv/iptv_client.dart
+@@ -0,0 +1,537 @@
++// IPTV (M3U + XMLTV) as a Live TV source.
++//
++// An IPTV source is a [MediaServerClient] that only does Live TV. It is never
++// registered with the server manager, so libraries, search and home never see
++// it; [MultiServerProvider] adds it to the Live TV server list (one entry per
++// playlist group, which makes the guide show the groups as sections) and
++// resolves its id for playback. Every other server method is unsupported and
++// logs its name if something calls it anyway.
++//
++// Sources are configured in $XDG_CONFIG_HOME/plezy-plus/iptv.json:
++//
++//   {"sources": [{"id": "tvprep", "name": "TV",
++//                 "playlist": "/path/playlist.m3u", "guide": "/path/epg.xml"}]}
++//
++// playlist/guide may be local paths or http(s) URLs; guide defaults to the
++// playlist's url-tvg header.
++import 'dart:async';
++import 'dart:convert';
++import 'dart:io';
++import 'dart:isolate';
++
++import '../media/ids.dart';
++import '../media/live_tv_support.dart';
++import '../media/media_backend.dart';
++import '../media/media_server_client.dart';
++import '../media/media_source_info.dart';
++import '../media/server_capabilities.dart';
++import '../models/livetv_capture_buffer.dart';
++import '../models/livetv_channel.dart';
++import '../models/livetv_program.dart';
++import '../models/transcode_quality_preset.dart';
++import '../services/favorite_channels_repository.dart';
++import '../utils/app_logger.dart';
++import 'iptv_parsers.dart';
++
++/// Group label for playlist entries without a group-title.
++const _ungrouped = 'Canais';
++
++class IptvSourceConfig {
++  final String id;
++  final String name;
++  final String playlist;
++  final String? guide;
++
++  const IptvSourceConfig({required this.id, required this.name, required this.playlist, this.guide});
++
++  static IptvSourceConfig? fromJson(Object? json) {
++    if (json is! Map) return null;
++    final playlist = json['playlist'];
++    if (playlist is! String || playlist.trim().isEmpty) return null;
++    final id = (json['id'] as String?)?.trim();
++    return IptvSourceConfig(
++      id: (id == null || id.isEmpty) ? 'iptv' : id,
++      name: (json['name'] as String?)?.trim().isNotEmpty == true ? (json['name'] as String).trim() : 'IPTV',
++      playlist: playlist.trim(),
++      guide: (json['guide'] as String?)?.trim(),
++    );
++  }
++
++  @override
++  bool operator ==(Object other) =>
++      other is IptvSourceConfig &&
++      other.id == id &&
++      other.name == name &&
++      other.playlist == playlist &&
++      other.guide == guide;
++
++  @override
++  int get hashCode => Object.hash(id, name, playlist, guide);
++}
++
++// Top-level so the isolate closure captures only its arguments, never a client.
++Future<IptvPlaylist> _parseM3uInBackground(String text) => Isolate.run(() => parseM3u(text));
++
++Future<List<IptvProgramme>> _parseXmltvInBackground(String text, Set<String> channels) =>
++    Isolate.run(() => parseXmltv(text, channels: channels));
++
++bool _isRemote(String location) => location.startsWith('http://') || location.startsWith('https://');
++
++/// Reads a local file or downloads a URL as text.
++Future<String> _readText(String location) async {
++  if (!_isRemote(location)) return File(location).readAsString();
++  final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
++  try {
++    final request = await client.getUrl(Uri.parse(location));
++    request.headers.set(HttpHeaders.userAgentHeader, 'Plezy');
++    final response = await request.close().timeout(const Duration(minutes: 2));
++    if (response.statusCode != 200) throw HttpException('HTTP ${response.statusCode}', uri: Uri.parse(location));
++    final bytes = await response.fold<List<int>>(<int>[], (a, b) => a..addAll(b));
++    final isGzip = bytes.length > 2 && bytes[0] == 0x1f && bytes[1] == 0x8b;
++    return utf8.decode(isGzip ? gzip.decode(bytes) : bytes, allowMalformed: true);
++  } finally {
++    client.close(force: true);
++  }
++}
++
++/// A cheap change marker: modification time for files, a clock for URLs
++/// (re-downloaded at most hourly).
++Future<String> _versionOf(String location) async {
++  if (_isRemote(location)) return 'hour:${DateTime.now().millisecondsSinceEpoch ~/ 3600000}';
++  try {
++    final stat = await File(location).stat();
++    return '${stat.modified.millisecondsSinceEpoch}:${stat.size}';
++  } catch (_) {
++    return 'missing';
++  }
++}
++
++/// Serves local logo files to the image loader over loopback. Only files the
++/// playlist names are reachable, by index.
++class _LogoServer {
++  HttpServer? _server;
++  final List<String> _paths = [];
++  final Map<String, int> _index = {};
++
++  Future<String?> urlFor(String path) async {
++    if (!File(path).existsSync()) return null;
++    final server = await _ensure();
++    if (server == null) return null;
++    final i = _index.putIfAbsent(path, () {
++      _paths.add(path);
++      return _paths.length - 1;
++    });
++    final ext = path.contains('.') ? path.substring(path.lastIndexOf('.')) : '';
++    return 'http://127.0.0.1:${server.port}/logo/$i$ext';
++  }
++
++  Future<HttpServer?> _ensure() async {
++    if (_server != null) return _server;
++    try {
++      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
++      server.listen(_handle);
++      _server = server;
++      return server;
++    } catch (e) {
++      appLogger.w('IPTV: could not start the local logo server', error: e);
++      return null;
++    }
++  }
++
++  Future<void> _handle(HttpRequest request) async {
++    final match = RegExp(r'^/logo/(\d+)').firstMatch(request.uri.path);
++    final i = match == null ? null : int.tryParse(match.group(1)!);
++    final response = request.response;
++    if (i == null || i >= _paths.length) {
++      response.statusCode = HttpStatus.notFound;
++      await response.close();
++      return;
++    }
++    final path = _paths[i];
++    final lower = path.toLowerCase();
++    response.headers.contentType = lower.endsWith('.svg')
++        ? ContentType('image', 'svg+xml')
++        : lower.endsWith('.jpg') || lower.endsWith('.jpeg')
++        ? ContentType('image', 'jpeg')
++        : ContentType('image', 'png');
++    response.headers.set(HttpHeaders.cacheControlHeader, 'max-age=3600');
++    try {
++      await response.addStream(File(path).openRead());
++    } catch (_) {
++      response.statusCode = HttpStatus.notFound;
++    }
++    await response.close();
++  }
++
++  Future<void> close() async {
++    await _server?.close(force: true);
++    _server = null;
++  }
++}
++
++class _IptvChannel {
++  final LiveTvChannel channel;
++  final String url;
++  final String group;
++
++  const _IptvChannel(this.channel, this.url, this.group);
++}
++
++class IptvClient implements MediaServerClient {
++  IptvClient(this.config, {FavoriteChannelsRepository? favorites})
++    : _favorites = favorites ?? const SharedPreferencesFavoriteChannelsRepository();
++
++  final IptvSourceConfig config;
++  final FavoriteChannelsRepository _favorites;
++  final _LogoServer _logos = _LogoServer();
++
++  List<_IptvChannel> _channels = const [];
++  List<String> _groups = const [];
++  String? _playlistVersion;
++  String? _guideLocation;
++  Future<void>? _loadingChannels;
++
++  List<IptvProgramme> _programmes = const [];
++  String? _guideVersion;
++  Future<void>? _loadingGuide;
++
++  // ---------------------------------------------------------------- identity
++
++  @override
++  ServerId get serverId => ServerId('iptv-${config.id}');
++
++  @override
++  String? get serverName => config.name;
++
++  /// Reported as a MediaBrowser backend so placeholder items take the generic
++  /// path; this client is never a JellyfinClient, so no Jellyfin API is used.
++  @override
++  MediaBackend get backend => MediaBackend.jellyfin;
++
++  @override
++  ServerCapabilities get capabilities => const ServerCapabilities(liveTv: true, videoTranscoding: false);
++
++  @override
++  Object get authenticationSessionId => this;
++
++  @override
++  late final LiveTvSupport liveTv = _IptvLiveTv(this);
++
++  @override
++  Future<HealthStatus> checkHealth() async => HealthStatus.online;
++
++  @override
++  bool get isOfflineMode => false;
++
++  @override
++  void setOfflineMode(bool offline) {}
++
++  @override
++  String thumbnailUrl(String? path, {int? width, int? height, bool cover = true}) => path ?? '';
++
++  @override
++  String externalImageUrl(String url, {int? width, int? height, bool cover = true}) => url;
++
++  @override
++  Map<String, String> get streamHeaders => const {};
++
++  @override
++  void close() => unawaited(_logos.close());
++
++  @override
++  dynamic noSuchMethod(Invocation invocation) {
++    appLogger.w('IPTV: unsupported server call ${invocation.memberName} on ${config.name}');
++    throw UnsupportedError('IPTV sources only provide Live TV (${invocation.memberName})');
++  }
++
++  // ---------------------------------------------------------------- data
++
++  /// Playlist groups in playlist order.
++  Future<List<String>> groups() async {
++    await _ensureChannels();
++    return _groups;
++  }
++
++  Future<void> _ensureChannels() async {
++    final version = await _versionOf(config.playlist);
++    if (version == _playlistVersion && _channels.isNotEmpty) return;
++    final inFlight = _loadingChannels;
++    if (inFlight != null) return inFlight;
++    final load = _loadChannels(version);
++    _loadingChannels = load;
++    try {
++      await load;
++    } finally {
++      _loadingChannels = null;
++    }
++  }
++
++  Future<void> _loadChannels(String version) async {
++    final text = await _readText(config.playlist);
++    final playlist = await _parseM3uInBackground(text);
++    final channels = <_IptvChannel>[];
++    final groups = <String>[];
++    final usedKeys = <String>{};
++    var position = 0;
++    for (final e in playlist.entries) {
++      position++;
++      final group = e.group ?? _ungrouped;
++      if (!groups.contains(group)) groups.add(group);
++      var key = e.tvgId ?? e.name;
++      if (!usedKeys.add(key)) {
++        var n = 2;
++        while (!usedKeys.add('$key#$n')) {
++          n++;
++        }
++        key = '$key#$n';
++      }
++      String? thumb = e.logo;
++      if (thumb != null && !_isRemote(thumb)) {
++        thumb = await _logos.urlFor(thumb.startsWith('file://') ? Uri.parse(thumb).toFilePath() : thumb);
++      }
++      channels.add(
++        _IptvChannel(
++          LiveTvChannel(
++            key: key,
++            identifier: e.tvgId ?? key,
++            title: e.name,
++            callSign: e.name,
++            thumb: thumb,
++            number: e.number ?? '$position',
++            lineup: group,
++            serverId: serverId,
++            serverName: config.name,
++          ),
++          e.url,
++          group,
++        ),
++      );
++    }
++    _channels = channels;
++    _groups = groups;
++    _playlistVersion = version;
++    _guideLocation = (config.guide?.isNotEmpty ?? false) ? config.guide : playlist.guideUrl;
++    appLogger.i('IPTV: ${config.name}: ${channels.length} channels in ${groups.length} groups');
++  }
++
++  Future<void> _ensureGuide() async {
++    await _ensureChannels();
++    final location = _guideLocation;
++    if (location == null) return;
++    final version = '$location@${await _versionOf(location)}';
++    if (version == _guideVersion) return;
++    final inFlight = _loadingGuide;
++    if (inFlight != null) return inFlight;
++    final load = () async {
++      final text = await _readText(location);
++      final wanted = {for (final c in _channels) c.channel.identifier ?? c.channel.key};
++      _programmes = await _parseXmltvInBackground(text, wanted);
++      _guideVersion = version;
++      appLogger.i('IPTV: ${config.name}: ${_programmes.length} guide programmes');
++    }();
++    _loadingGuide = load;
++    try {
++      await load;
++    } catch (e) {
++      appLogger.w('IPTV: could not load the guide for ${config.name}', error: e);
++    } finally {
++      _loadingGuide = null;
++    }
++  }
++
++  _IptvChannel? _channelByKey(String key) {
++    for (final c in _channels) {
++      if (c.channel.key == key) return c;
++    }
++    return null;
++  }
++
++  LiveTvProgram _toProgram(IptvProgramme p) => LiveTvProgram(
++    key: 'iptv:${p.channel}:${p.start}',
++    title: p.title.isEmpty ? (p.subtitle ?? '') : p.title,
++    summary: p.subtitle == null ? p.description : [p.subtitle, p.description].whereType<String>().join(' — '),
++    beginsAt: p.start,
++    endsAt: p.stop,
++    channelIdentifier: p.channel,
++    serverId: serverId,
++    serverName: config.name,
++  );
++}
++
++class _IptvLiveTv implements LiveTvSupport {
++  _IptvLiveTv(this._client);
++
++  final IptvClient _client;
++
++  String get _favoritesKey => 'iptv_fav_channels:${_client.config.id}';
++
++  @override
++  LiveTvDvrSupport? get dvr => null;
++
++  @override
++  Future<bool> isAvailable() async {
++    try {
++      await _client._ensureChannels();
++      return _client._channels.isNotEmpty;
++    } catch (e) {
++      appLogger.w('IPTV: ${_client.config.name} is unavailable', error: e);
++      return false;
++    }
++  }
++
++  @override
++  Future<List<LiveTvChannel>> fetchChannels({String? lineup}) async {
++    await _client._ensureChannels();
++    return [
++      for (final c in _client._channels)
++        if (lineup == null || c.group == lineup) c.channel,
++    ];
++  }
++
++  @override
++  Future<List<LiveTvProgram>> fetchSchedule({DateTime? from, DateTime? to}) async {
++    await _client._ensureGuide();
++    final fromS = from == null ? null : from.millisecondsSinceEpoch ~/ 1000;
++    final toS = to == null ? null : to.millisecondsSinceEpoch ~/ 1000;
++    return [
++      for (final p in _client._programmes)
++        if ((fromS == null || p.stop > fromS) && (toS == null || p.start < toS)) _client._toProgram(p),
++    ];
++  }
++
++  @override
++  Future<LiveTvPlaybackSession?> startPlayback(
++    String channelKey, {
++    String? dvrKey,
++    TranscodeQualityPreset quality = TranscodeQualityPreset.original,
++  }) async {
++    await _client._ensureChannels();
++    final c = _client._channelByKey(channelKey);
++    if (c == null) {
++      appLogger.w('IPTV: unknown channel $channelKey');
++      return null;
++    }
++    return _IptvPlaybackSession(c.url);
++  }
++
++  @override
++  Future<String> buildFavoriteChannelSource({String? lineup}) async =>
++      'iptv://${_client.config.id}/${Uri.encodeComponent(lineup ?? '')}';
++
++  @override
++  String get favoriteStoreKey => 'iptv:${_client.config.id}';
++
++  @override
++  FavoriteChannelPersistenceMode get favoritePersistenceMode => FavoriteChannelPersistenceMode.sharedFullList;
++
++  @override
++  Future<List<FavoriteChannel>> fetchFavoriteChannels({bool migrate = true, void Function()? checkCurrent}) =>
++      _client._favorites.read(key: _favoritesKey, legacyKey: _favoritesKey, migrate: false, checkCurrent: checkCurrent);
++
++  @override
++  Future<void> setFavoriteChannels(List<FavoriteChannel> channels, {void Function()? checkCurrent}) =>
++      _client._favorites.write(_favoritesKey, channels, checkCurrent: checkCurrent);
++}
++
++/// The stream is the provider's URL itself: nothing to negotiate, release or
++/// report. mpv opens it directly, and replacing the file on a zap closes the
++/// old connection, which single-connection subscriptions rely on.
++class _IptvPlaybackSession implements LiveTvPlaybackSession {
++  _IptvPlaybackSession(this.url);
++
++  final String url;
++
++  @override
++  LiveProgramInfo get program => LiveProgramInfo.none;
++
++  @override
++  LiveTvBackgroundPolicy get backgroundPolicy => LiveTvBackgroundPolicy.stopAndExit;
++
++  @override
++  CaptureBuffer? get captureBuffer => null;
++
++  @override
++  List<MediaSubtitleTrack> get subtitleTracks => const [];
++
++  @override
++  bool get canTimeShift => false;
++
++  @override
++  Future<String?> streamUrlAt({int? offsetSeconds, MediaSubtitleTrack? subtitleTrack}) async =>
++      offsetSeconds == null && subtitleTrack == null ? url : null;
++
++  @override
++  Future<LiveTimelineUpdate?> reportTimeline({
++    required String state,
++    required int positionMs,
++    required int durationMs,
++  }) async => null;
++
++  @override
++  Future<void> discard() async {}
++
++  @override
++  Future<LiveTvPlaybackSession?> recover({required bool directStream, required bool directStreamAudio}) async => this;
++}
++
++/// The configured IPTV sources, reloaded when the config file changes.
++class IptvRegistry {
++  IptvRegistry._();
++
++  static final IptvRegistry instance = IptvRegistry._();
++
++  final Map<String, IptvClient> _clients = {};
++  String? _configVersion;
++
++  static String get configPath {
++    final env = Platform.environment;
++    final base = env['XDG_CONFIG_HOME']?.isNotEmpty == true ? env['XDG_CONFIG_HOME']! : '${env['HOME']}/.config';
++    return '$base/plezy-plus/iptv.json';
++  }
++
++  IptvClient? clientFor(String serverId) => _clients[serverId];
++
++  Future<List<IptvClient>> clients() async {
++    if (!Platform.isLinux) return const [];
++    final path = configPath;
++    final version = await _versionOf(path);
++    if (version != _configVersion) {
++      _configVersion = version;
++      final configs = <IptvSourceConfig>[];
++      if (version != 'missing') {
++        try {
++          final json = jsonDecode(await File(path).readAsString());
++          final sources = json is Map ? json['sources'] : json;
++          if (sources is List) configs.addAll(sources.map(IptvSourceConfig.fromJson).whereType<IptvSourceConfig>());
++        } catch (e) {
++          appLogger.w('IPTV: could not read $path', error: e);
++        }
++      }
++      final next = <String, IptvClient>{};
++      for (final c in configs) {
++        final id = 'iptv-${c.id}';
++        final existing = _clients[id];
++        next[id] = existing != null && existing.config == c ? existing : IptvClient(c);
++      }
++      for (final entry in _clients.entries) {
++        if (!identical(next[entry.key], entry.value)) entry.value.close();
++      }
++      _clients
++        ..clear()
++        ..addAll(next);
++    }
++    return _clients.values.toList();
++  }
++
++  /// One Live TV entry per playlist group: (serverId, dvrKey, lineup).
++  Future<List<({String serverId, String dvrKey, String lineup})>> liveTvEntries() async {
++    final out = <({String serverId, String dvrKey, String lineup})>[];
++    for (final client in await clients()) {
++      if (!await client.liveTv.isAvailable()) continue;
++      for (final group in await client.groups()) {
++        out.add((serverId: client.serverId, dvrKey: 'iptv:$group', lineup: group));
++      }
++    }
++    return out;
++  }
++}
+diff --git a/lib/iptv/iptv_parsers.dart b/lib/iptv/iptv_parsers.dart
+new file mode 100644
+index 000000000..35948c7bc
+--- /dev/null
++++ b/lib/iptv/iptv_parsers.dart
+@@ -0,0 +1,209 @@
++// Playlist (M3U) and guide (XMLTV) parsing for IPTV sources.
++//
++// Both parsers are plain functions over strings so they can run in a
++// background isolate (see IptvSourceData.load) and be unit tested directly.
++
++/// One channel line of an extended M3U playlist.
++class IptvPlaylistEntry {
++  final String name;
++  final String url;
++  final String? tvgId;
++  final String? tvgName;
++  final String? logo;
++  final String? group;
++  final String? number;
++
++  const IptvPlaylistEntry({
++    required this.name,
++    required this.url,
++    this.tvgId,
++    this.tvgName,
++    this.logo,
++    this.group,
++    this.number,
++  });
++}
++
++class IptvPlaylist {
++  final List<IptvPlaylistEntry> entries;
++
++  /// The guide named in the `#EXTM3U url-tvg="..."` header, if any.
++  final String? guideUrl;
++
++  const IptvPlaylist(this.entries, {this.guideUrl});
++}
++
++/// One programme from an XMLTV guide, times in epoch seconds.
++class IptvProgramme {
++  final String channel;
++  final int start;
++  final int stop;
++  final String title;
++  final String? subtitle;
++  final String? description;
++  final String? category;
++
++  const IptvProgramme({
++    required this.channel,
++    required this.start,
++    required this.stop,
++    required this.title,
++    this.subtitle,
++    this.description,
++    this.category,
++  });
++}
++
++final _attribute = RegExp(r'([A-Za-z0-9_-]+)="([^"]*)"');
++
++String? _nonEmpty(String? s) {
++  final t = s?.trim();
++  return t == null || t.isEmpty ? null : t;
++}
++
++IptvPlaylist parseM3u(String text) {
++  final entries = <IptvPlaylistEntry>[];
++  String? guideUrl;
++  Map<String, String>? pendingAttrs;
++  String? pendingName;
++  String? pendingGroup;
++
++  for (final raw in text.split(RegExp(r'\r?\n'))) {
++    final line = raw.trim();
++    if (line.isEmpty) continue;
++    if (line.startsWith('#EXTM3U')) {
++      final attrs = {for (final m in _attribute.allMatches(line)) m.group(1)!: m.group(2)!};
++      guideUrl = _nonEmpty(attrs['url-tvg'] ?? attrs['x-tvg-url']);
++      continue;
++    }
++    if (line.startsWith('#EXTINF')) {
++      // Attributes sit between "#EXTINF:-1" and the comma that starts the name;
++      // quoted values may themselves contain commas.
++      final header = line.substring(line.indexOf(':') + 1);
++      var inQuotes = false;
++      var split = -1;
++      for (var i = 0; i < header.length; i++) {
++        final c = header[i];
++        if (c == '"') inQuotes = !inQuotes;
++        if (c == ',' && !inQuotes) {
++          split = i;
++          break;
++        }
++      }
++      final attrPart = split < 0 ? header : header.substring(0, split);
++      pendingAttrs = {for (final m in _attribute.allMatches(attrPart)) m.group(1)!.toLowerCase(): m.group(2)!};
++      pendingName = split < 0 ? null : header.substring(split + 1).trim();
++      continue;
++    }
++    if (line.startsWith('#EXTGRP:')) {
++      pendingGroup = _nonEmpty(line.substring('#EXTGRP:'.length));
++      continue;
++    }
++    if (line.startsWith('#')) continue;
++
++    // A URL line closes the pending entry.
++    if (pendingAttrs != null) {
++      final attrs = pendingAttrs;
++      final name = _nonEmpty(pendingName) ?? _nonEmpty(attrs['tvg-name']) ?? line;
++      entries.add(
++        IptvPlaylistEntry(
++          name: name,
++          url: line,
++          tvgId: _nonEmpty(attrs['tvg-id']),
++          tvgName: _nonEmpty(attrs['tvg-name']),
++          logo: _nonEmpty(attrs['tvg-logo']),
++          group: _nonEmpty(attrs['group-title']) ?? pendingGroup,
++          number: _nonEmpty(attrs['tvg-chno'] ?? attrs['channel-number']),
++        ),
++      );
++    }
++    pendingAttrs = null;
++    pendingName = null;
++    pendingGroup = null;
++  }
++  return IptvPlaylist(entries, guideUrl: guideUrl);
++}
++
++final _programme = RegExp(r'<programme\b([^>]*)>(.*?)</programme>', dotAll: true);
++final _timeValue = RegExp(r'^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})?\s*([+-]\d{4})?');
++
++/// XMLTV time ("20261127083000 +0000") to epoch seconds; null if unreadable.
++int? parseXmltvTime(String? value) {
++  if (value == null) return null;
++  final m = _timeValue.firstMatch(value.trim());
++  if (m == null) return null;
++  final utc = DateTime.utc(
++    int.parse(m.group(1)!),
++    int.parse(m.group(2)!),
++    int.parse(m.group(3)!),
++    int.parse(m.group(4)!),
++    int.parse(m.group(5)!),
++    int.tryParse(m.group(6) ?? '0') ?? 0,
++  );
++  var seconds = utc.millisecondsSinceEpoch ~/ 1000;
++  final offset = m.group(7);
++  if (offset != null) {
++    final sign = offset.startsWith('-') ? -1 : 1;
++    final hours = int.parse(offset.substring(1, 3));
++    final minutes = int.parse(offset.substring(3, 5));
++    seconds -= sign * (hours * 3600 + minutes * 60);
++  }
++  return seconds;
++}
++
++String _unescapeXml(String s) {
++  if (!s.contains('&')) return s;
++  return s.replaceAllMapped(RegExp(r'&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);'), (m) {
++    final e = m.group(1)!;
++    switch (e) {
++      case 'amp':
++        return '&';
++      case 'lt':
++        return '<';
++      case 'gt':
++        return '>';
++      case 'quot':
++        return '"';
++      case 'apos':
++        return "'";
++    }
++    final code = e.startsWith('#x') ? int.tryParse(e.substring(2), radix: 16) : int.tryParse(e.substring(1));
++    return code == null ? m.group(0)! : String.fromCharCode(code);
++  });
++}
++
++String? _childText(String body, String tag) {
++  final m = RegExp('<$tag\\b[^>]*>(.*?)</$tag>', dotAll: true).firstMatch(body);
++  if (m == null) return null;
++  final text = m.group(1)!.replaceAll(RegExp(r'<!\[CDATA\[|\]\]>'), '');
++  return _nonEmpty(_unescapeXml(text));
++}
++
++/// Programmes for the given channel ids (all when [channels] is null) that
++/// overlap [from]..[to] (epoch seconds; open-ended when null).
++List<IptvProgramme> parseXmltv(String text, {Set<String>? channels, int? from, int? to}) {
++  final out = <IptvProgramme>[];
++  for (final m in _programme.allMatches(text)) {
++    final attrs = {for (final a in _attribute.allMatches(m.group(1)!)) a.group(1)!: a.group(2)!};
++    final channel = attrs['channel'];
++    if (channel == null || (channels != null && !channels.contains(_unescapeXml(channel)))) continue;
++    final start = parseXmltvTime(attrs['start']);
++    final stop = parseXmltvTime(attrs['stop']);
++    if (start == null || stop == null || stop <= start) continue;
++    if (from != null && stop <= from) continue;
++    if (to != null && start >= to) continue;
++    final body = m.group(2)!;
++    out.add(
++      IptvProgramme(
++        channel: _unescapeXml(channel),
++        start: start,
++        stop: stop,
++        title: _childText(body, 'title') ?? '',
++        subtitle: _childText(body, 'sub-title'),
++        description: _childText(body, 'desc'),
++        category: _childText(body, 'category'),
++      ),
++    );
++  }
++  return out;
++}
+diff --git a/lib/providers/multi_server_provider.dart b/lib/providers/multi_server_provider.dart
+index 8b2ee3dee..90129542f 100644
+--- a/lib/providers/multi_server_provider.dart
++++ b/lib/providers/multi_server_provider.dart
+@@ -4,6 +4,7 @@ import '../media/ids.dart';
+ 
+ import 'package:flutter/foundation.dart';
+ 
++import '../iptv/iptv_client.dart';
+ import '../media/media_server_client.dart';
+ import '../models/livetv_dvr.dart';
+ import '../mixins/disposable_change_notifier_mixin.dart';
+@@ -190,7 +191,7 @@ class MultiServerProvider extends ChangeNotifier with DisposableChangeNotifierMi
+   DataAggregationService get aggregationService => _aggregationService;
+ 
+   MediaServerClient? getClientForServer(ServerId serverId) {
+-    return _serverManager.getClient(serverId);
++    return IptvRegistry.instance.clientFor(serverId) ?? _serverManager.getClient(serverId);
+   }
+ 
+   /// Get the [PlexClient] for a server, or `null` if the server is Jellyfin
+@@ -333,6 +334,14 @@ class MultiServerProvider extends ChangeNotifier with DisposableChangeNotifierMi
+     final visibleLiveTvServers = newLiveTvServers
+         .where((s) => _serverManager.isServerVisible(ServerId(s.serverId)))
+         .toList();
++    // IPTV playlists (plezy-plus): one Live TV entry per playlist group.
++    try {
++      for (final e in await IptvRegistry.instance.liveTvEntries()) {
++        visibleLiveTvServers.add(LiveTvServerInfo(serverId: e.serverId, dvrKey: e.dvrKey, lineup: e.lineup));
++      }
++    } catch (e) {
++      appLogger.w('IPTV: could not list sources', error: e);
++    }
+ 
+     final hadLiveTv = _hasLiveTv;
+     final oldServerIds = _liveTvServers.map((s) => '${s.serverId}\u0000${s.dvrKey}').toSet();
+diff --git a/test/iptv/iptv_test.dart b/test/iptv/iptv_test.dart
+new file mode 100644
+index 000000000..eccfe0f09
+--- /dev/null
++++ b/test/iptv/iptv_test.dart
+@@ -0,0 +1,158 @@
++import 'dart:convert';
++import 'dart:io';
++
++import 'package:flutter_test/flutter_test.dart';
++import 'package:plezy/iptv/iptv_client.dart';
++import 'package:plezy/iptv/iptv_parsers.dart';
++import 'package:plezy/models/livetv_channel.dart';
++import 'package:plezy/services/favorite_channels_repository.dart';
++
++const _playlist = '''
++#EXTM3U url-tvg="http://example.com/epg.xml"
++#EXTINF:-1 tvg-id="sport-tv-1" tvg-chno="29" tvg-name="Sport TV 1" tvg-logo="LOGO" group-title="Desporto",Sport TV 1
++http://provider/live/u/p/1.ts
++#EXTINF:-1 tvg-id="rtp-1" tvg-chno="1" group-title="Generalistas",RTP 1, a name with a comma
++http://provider/live/u/p/2.ts
++#EXTINF:-1,No Attributes
++http://provider/live/u/p/3.ts
++''';
++
++const _guide = '''<?xml version="1.0" encoding="UTF-8"?>
++<tv>
++  <channel id="sport-tv-1"><display-name>Sport TV 1</display-name></channel>
++  <programme start="20261127200000 +0000" stop="20261127220000 +0000" channel="sport-tv-1">
++    <title lang="pt">Futebol &amp; Companhia</title><desc>Liga dos Campeões</desc>
++  </programme>
++  <programme start="20261127210000 +0100" stop="20261127230000 +0100" channel="rtp-1">
++    <title>Telejornal</title><sub-title>Edição da noite</sub-title>
++  </programme>
++  <programme start="20261127200000 +0000" stop="20261127210000 +0000" channel="other">
++    <title>Not ours</title>
++  </programme>
++</tv>
++''';
++
++class _MemoryFavorites implements FavoriteChannelsRepository {
++  final Map<String, List<FavoriteChannel>> store = {};
++
++  @override
++  Future<List<FavoriteChannel>> read({
++    required String key,
++    required String legacyKey,
++    bool migrate = true,
++    void Function()? checkCurrent,
++  }) async => store[key] ?? const [];
++
++  @override
++  Future<void> write(String key, List<FavoriteChannel> channels, {void Function()? checkCurrent}) async =>
++      store[key] = channels;
++}
++
++void main() {
++  group('parseM3u', () {
++    test('reads attributes, names with commas and the guide header', () {
++      final p = parseM3u(_playlist);
++      expect(p.guideUrl, 'http://example.com/epg.xml');
++      expect(p.entries, hasLength(3));
++      expect(p.entries[0].tvgId, 'sport-tv-1');
++      expect(p.entries[0].number, '29');
++      expect(p.entries[0].group, 'Desporto');
++      expect(p.entries[0].url, 'http://provider/live/u/p/1.ts');
++      expect(p.entries[1].name, 'RTP 1, a name with a comma');
++      expect(p.entries[2].name, 'No Attributes');
++      expect(p.entries[2].group, isNull);
++    });
++  });
++
++  group('parseXmltv', () {
++    test('converts times to UTC, unescapes text and filters channels', () {
++      final all = parseXmltv(_guide);
++      expect(all, hasLength(3));
++      expect(all[0].title, 'Futebol & Companhia');
++      expect(all[0].start, DateTime.utc(2026, 11, 27, 20).millisecondsSinceEpoch ~/ 1000);
++      // +0100 means 21:00 local is 20:00 UTC.
++      expect(all[1].start, DateTime.utc(2026, 11, 27, 20).millisecondsSinceEpoch ~/ 1000);
++      expect(all[1].subtitle, 'Edição da noite');
++      expect(parseXmltv(_guide, channels: {'sport-tv-1', 'rtp-1'}), hasLength(2));
++    });
++
++    test('keeps only programmes overlapping the window', () {
++      final from = DateTime.utc(2026, 11, 27, 21, 30).millisecondsSinceEpoch ~/ 1000;
++      final got = parseXmltv(_guide, from: from);
++      expect(got.map((p) => p.channel), ['sport-tv-1', 'rtp-1']);
++    });
++  });
++
++  group('IptvClient', () {
++    late Directory dir;
++    late IptvClient client;
++
++    setUp(() async {
++      dir = await Directory.systemTemp.createTemp('iptv_test');
++      final logo = File('${dir.path}/logo.png')..writeAsBytesSync([0x89, 0x50, 0x4e, 0x47]);
++      File('${dir.path}/playlist.m3u').writeAsStringSync(_playlist.replaceAll('LOGO', logo.path));
++      File('${dir.path}/epg.xml').writeAsStringSync(_guide);
++      client = IptvClient(
++        IptvSourceConfig(
++          id: 'test',
++          name: 'TV',
++          playlist: '${dir.path}/playlist.m3u',
++          guide: '${dir.path}/epg.xml',
++        ),
++        favorites: _MemoryFavorites(),
++      );
++    });
++
++    tearDown(() async {
++      client.close();
++      await dir.delete(recursive: true);
++    });
++
++    test('groups channels and filters by lineup', () async {
++      expect(await client.groups(), ['Desporto', 'Generalistas', 'Canais']);
++      final sport = await client.liveTv.fetchChannels(lineup: 'Desporto');
++      expect(sport.single.title, 'Sport TV 1');
++      expect(sport.single.serverId, 'iptv-test');
++      expect((await client.liveTv.fetchChannels()).length, 3);
++    });
++
++    test('serves local logos over loopback', () async {
++      final ch = (await client.liveTv.fetchChannels(lineup: 'Desporto')).single;
++      expect(ch.thumb, startsWith('http://127.0.0.1:'));
++      final http = HttpClient();
++      final res = await (await http.getUrl(Uri.parse(ch.thumb!))).close();
++      expect(res.statusCode, 200);
++      expect(await res.fold<List<int>>([], (a, b) => a..addAll(b)), [0x89, 0x50, 0x4e, 0x47]);
++      http.close();
++    });
++
++    test('schedules match channel identifiers and the playback URL is the stream', () async {
++      final programs = await client.liveTv.fetchSchedule(
++        from: DateTime.utc(2026, 11, 27),
++        to: DateTime.utc(2026, 11, 28),
++      );
++      expect(programs.map((p) => p.channelIdentifier).toSet(), {'sport-tv-1', 'rtp-1'});
++      final session = await client.liveTv.startPlayback('sport-tv-1');
++      expect(await session!.streamUrlAt(), 'http://provider/live/u/p/1.ts');
++      expect(await session.streamUrlAt(offsetSeconds: 10), isNull);
++      expect(session.canTimeShift, isFalse);
++    });
++
++    test('favorites round-trip', () async {
++      final fav = FavoriteChannel(source: 'iptv://test/Desporto', id: 'sport-tv-1', title: 'Sport TV 1');
++      await client.liveTv.setFavoriteChannels([fav]);
++      expect((await client.liveTv.fetchFavoriteChannels()).single.id, 'sport-tv-1');
++    });
++
++    test('other server calls are reported as unsupported', () {
++      expect(() => client.fetchLibraries(), throwsUnsupportedError);
++    });
++  });
++
++  test('config parsing accepts a list or an object', () {
++    final c = IptvSourceConfig.fromJson(jsonDecode('{"playlist": "/x.m3u"}'));
++    expect(c!.id, 'iptv');
++    expect(c.name, 'IPTV');
++    expect(IptvSourceConfig.fromJson(jsonDecode('{"name": "no playlist"}')), isNull);
++  });
++}
+-- 
+2.56.1
+

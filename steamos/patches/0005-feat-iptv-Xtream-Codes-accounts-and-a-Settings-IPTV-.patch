@@ -1,0 +1,1071 @@
+From a0ced744f8472784d3e1c40154593968b6d82ae3 Mon Sep 17 00:00:00 2001
+From: miibrito92 <43927953+miibrito92@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 16:25:12 +0000
+Subject: [PATCH 5/6] =?UTF-8?q?feat(iptv):=20Xtream=20Codes=20accounts=20a?=
+ =?UTF-8?q?nd=20a=20Settings=20=E2=86=92=20IPTV=20screen?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- Xtream Codes sources: categories become groups (provider order), live
+  streams become channels, the provider's xmltv.php is the default guide,
+  and dummy section-divider streams are skipped. A pasted get.php or
+  player_api.php link is accepted as the server address.
+- Quality variants ('X FHD', 'X HD', 'X') merge into one channel; the best
+  plays first and stream recovery steps through the others, one connection
+  at a time. Optional per source.
+- Settings → Connections → IPTV lists sources and adds/edits/removes Xtream
+  logins and M3U playlists. Saving checks the source first (channel and
+  group count) and refreshes Live TV. Sources live in the app preferences;
+  iptv.json stays supported (read-only in the screen).
+- Error messages name the server only: Xtream URLs carry the login.
+
+Screen text is chosen by app language (English/Portuguese) inside the
+feature, so the app's translation files are untouched.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ lib/iptv/iptv_client.dart                 | 263 ++++++++++++---
+ lib/iptv/iptv_parsers.dart                |  79 +++++
+ lib/iptv/iptv_settings_screen.dart        | 389 ++++++++++++++++++++++
+ lib/screens/settings/settings_screen.dart |   8 +
+ test/iptv/iptv_test.dart                  | 102 +++++-
+ 5 files changed, 795 insertions(+), 46 deletions(-)
+ create mode 100644 lib/iptv/iptv_settings_screen.dart
+
+diff --git a/lib/iptv/iptv_client.dart b/lib/iptv/iptv_client.dart
+index 441d7ff9a..372ea65b0 100644
+--- a/lib/iptv/iptv_client.dart
++++ b/lib/iptv/iptv_client.dart
+@@ -7,13 +7,17 @@
+ // resolves its id for playback. Every other server method is unsupported and
+ // logs its name if something calls it anyway.
+ //
+-// Sources are configured in $XDG_CONFIG_HOME/plezy-plus/iptv.json:
++// Sources are added in Settings → IPTV (stored in the app's preferences) or,
++// on Linux, in $XDG_CONFIG_HOME/plezy-plus/iptv.json:
+ //
+ //   {"sources": [{"id": "tvprep", "name": "TV",
+-//                 "playlist": "/path/playlist.m3u", "guide": "/path/epg.xml"}]}
++//                 "playlist": "/path/playlist.m3u", "guide": "/path/epg.xml"},
++//                {"id": "x", "type": "xtream", "name": "My IPTV",
++//                 "playlist": "http://host:port", "username": "u", "password": "p"}]}
+ //
+-// playlist/guide may be local paths or http(s) URLs; guide defaults to the
+-// playlist's url-tvg header.
++// For M3U, playlist/guide may be local paths or http(s) URLs; the guide
++// defaults to the playlist's url-tvg header. For Xtream Codes, playlist is the
++// server address and the guide defaults to the provider's xmltv.php.
+ import 'dart:async';
+ import 'dart:convert';
+ import 'dart:io';
+@@ -29,6 +33,7 @@ import '../models/livetv_capture_buffer.dart';
+ import '../models/livetv_channel.dart';
+ import '../models/livetv_program.dart';
+ import '../models/transcode_quality_preset.dart';
++import '../services/base_shared_preferences_service.dart';
+ import '../services/favorite_channels_repository.dart';
+ import '../utils/app_logger.dart';
+ import 'iptv_parsers.dart';
+@@ -36,37 +41,76 @@ import 'iptv_parsers.dart';
+ /// Group label for playlist entries without a group-title.
+ const _ungrouped = 'Canais';
+ 
++enum IptvSourceType { m3u, xtream }
++
+ class IptvSourceConfig {
+   final String id;
+   final String name;
++  final IptvSourceType type;
++
++  /// M3U: playlist path or URL. Xtream: server address (http://host:port).
+   final String playlist;
+   final String? guide;
+-
+-  const IptvSourceConfig({required this.id, required this.name, required this.playlist, this.guide});
+-
+-  static IptvSourceConfig? fromJson(Object? json) {
++  final String? username;
++  final String? password;
++
++  /// Merge 'X FHD' / 'X HD' / 'X' into one channel (best first, the others
++  /// tried in turn if a stream fails).
++  final bool mergeQualities;
++
++  /// True for sources added in Settings (editable there); false for iptv.json.
++  final bool stored;
++
++  const IptvSourceConfig({
++    required this.id,
++    required this.name,
++    required this.playlist,
++    this.type = IptvSourceType.m3u,
++    this.guide,
++    this.username,
++    this.password,
++    this.mergeQualities = true,
++    this.stored = false,
++  });
++
++  static IptvSourceConfig? fromJson(Object? json, {bool stored = false}) {
+     if (json is! Map) return null;
+-    final playlist = json['playlist'];
+-    if (playlist is! String || playlist.trim().isEmpty) return null;
++    final playlist = (json['playlist'] ?? json['server']) as String?;
++    if (playlist == null || playlist.trim().isEmpty) return null;
++    final type = json['type'] == 'xtream' ? IptvSourceType.xtream : IptvSourceType.m3u;
++    if (type == IptvSourceType.xtream && ((json['username'] as String?)?.isEmpty ?? true)) return null;
+     final id = (json['id'] as String?)?.trim();
++    final guide = (json['guide'] as String?)?.trim();
+     return IptvSourceConfig(
+       id: (id == null || id.isEmpty) ? 'iptv' : id,
+       name: (json['name'] as String?)?.trim().isNotEmpty == true ? (json['name'] as String).trim() : 'IPTV',
++      type: type,
+       playlist: playlist.trim(),
+-      guide: (json['guide'] as String?)?.trim(),
++      guide: guide == null || guide.isEmpty ? null : guide,
++      username: (json['username'] as String?)?.trim(),
++      password: json['password'] as String?,
++      mergeQualities: json['mergeQualities'] as bool? ?? true,
++      stored: stored,
+     );
+   }
+ 
++  Map<String, Object?> toJson() => {
++    'id': id,
++    'name': name,
++    if (type == IptvSourceType.xtream) 'type': 'xtream',
++    'playlist': playlist,
++    if (guide != null) 'guide': guide,
++    if (username != null) 'username': username,
++    if (password != null) 'password': password,
++    'mergeQualities': mergeQualities,
++  };
++
+   @override
+   bool operator ==(Object other) =>
+-      other is IptvSourceConfig &&
+-      other.id == id &&
+-      other.name == name &&
+-      other.playlist == playlist &&
+-      other.guide == guide;
++      other is IptvSourceConfig && jsonEncode(other.toJson()) == jsonEncode(toJson()) && other.stored == stored;
+ 
+   @override
+-  int get hashCode => Object.hash(id, name, playlist, guide);
++  int get hashCode => jsonEncode(toJson()).hashCode;
+ }
+ 
+ // Top-level so the isolate closure captures only its arguments, never a client.
+@@ -75,6 +119,18 @@ Future<IptvPlaylist> _parseM3uInBackground(String text) => Isolate.run(() => par
+ Future<List<IptvProgramme>> _parseXmltvInBackground(String text, Set<String> channels) =>
+     Isolate.run(() => parseXmltv(text, channels: channels));
+ 
++class IptvSourceException implements Exception {
++  final String message;
++  const IptvSourceException(this.message);
++  @override
++  String toString() => message;
++}
++
++class IptvSourceHttpException extends IptvSourceException {
++  final int statusCode;
++  const IptvSourceHttpException(this.statusCode, super.message);
++}
++
+ bool _isRemote(String location) => location.startsWith('http://') || location.startsWith('https://');
+ 
+ /// Reads a local file or downloads a URL as text.
+@@ -82,10 +138,23 @@ Future<String> _readText(String location) async {
+   if (!_isRemote(location)) return File(location).readAsString();
+   final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+   try {
+-    final request = await client.getUrl(Uri.parse(location));
+-    request.headers.set(HttpHeaders.userAgentHeader, 'Plezy');
+-    final response = await request.close().timeout(const Duration(minutes: 2));
+-    if (response.statusCode != 200) throw HttpException('HTTP ${response.statusCode}', uri: Uri.parse(location));
++    final uri = Uri.parse(location);
++    // Errors name the server only: Xtream URLs carry the login in the query.
++    final HttpClientResponse response;
++    try {
++      final request = await client.getUrl(uri);
++      request.headers.set(HttpHeaders.userAgentHeader, 'Plezy');
++      response = await request.close().timeout(const Duration(minutes: 2));
++    } on SocketException catch (e) {
++      throw IptvSourceException('Could not reach ${uri.host} (${e.osError?.message ?? e.message})');
++    } on TimeoutException {
++      throw IptvSourceException('${uri.host} did not answer in time');
++    } on HandshakeException {
++      throw IptvSourceException('Secure connection to ${uri.host} failed');
++    }
++    if (response.statusCode != 200) {
++      throw IptvSourceHttpException(response.statusCode, 'HTTP ${response.statusCode} from ${uri.host}');
++    }
+     final bytes = await response.fold<List<int>>(<int>[], (a, b) => a..addAll(b));
+     final isGzip = bytes.length > 2 && bytes[0] == 0x1f && bytes[1] == 0x8b;
+     return utf8.decode(isGzip ? gzip.decode(bytes) : bytes, allowMalformed: true);
+@@ -171,10 +240,12 @@ class _LogoServer {
+ 
+ class _IptvChannel {
+   final LiveTvChannel channel;
+-  final String url;
++
++  /// Stream URLs, best quality first.
++  final List<String> urls;
+   final String group;
+ 
+-  const _IptvChannel(this.channel, this.url, this.group);
++  const _IptvChannel(this.channel, this.urls, this.group);
+ }
+ 
+ class IptvClient implements MediaServerClient {
+@@ -253,7 +324,9 @@ class IptvClient implements MediaServerClient {
+   }
+ 
+   Future<void> _ensureChannels() async {
+-    final version = await _versionOf(config.playlist);
++    final version = config.type == IptvSourceType.xtream
++        ? 'hour:${DateTime.now().millisecondsSinceEpoch ~/ 3600000}'
++        : await _versionOf(config.playlist);
+     if (version == _playlistVersion && _channels.isNotEmpty) return;
+     final inFlight = _loadingChannels;
+     if (inFlight != null) return inFlight;
+@@ -266,18 +339,66 @@ class IptvClient implements MediaServerClient {
+     }
+   }
+ 
++  Future<IptvPlaylist> _fetchPlaylist() async {
++    if (config.type == IptvSourceType.m3u) return _parseM3uInBackground(await _readText(config.playlist));
++    final base = config.playlist.endsWith('/')
++        ? config.playlist.substring(0, config.playlist.length - 1)
++        : config.playlist;
++    final auth =
++        'username=${Uri.encodeQueryComponent(config.username ?? '')}&password=${Uri.encodeQueryComponent(config.password ?? '')}';
++    final Object? info;
++    try {
++      info = jsonDecode(await _readText('$base/player_api.php?$auth'));
++    } on IptvSourceHttpException catch (e) {
++      // Panels answer a bad login with 401/403/404 instead of auth=0.
++      if (e.statusCode == 401 || e.statusCode == 403 || e.statusCode == 404) {
++        throw const IptvSourceException(
++          'The server rejected the username or password (or this is not an Xtream Codes address)',
++        );
++      }
++      rethrow;
++    } on FormatException {
++      throw const IptvSourceException('This address does not look like an Xtream Codes server');
++    }
++    final user = info is Map ? info['user_info'] : null;
++    if (user is! Map || user['auth'] == 0 || user['auth'] == '0') {
++      throw const IptvSourceException('The server rejected the username or password');
++    }
++    final categories = jsonDecode(await _readText('$base/player_api.php?$auth&action=get_live_categories'));
++    final streams = jsonDecode(await _readText('$base/player_api.php?$auth&action=get_live_streams'));
++    return xtreamPlaylist(
++      categories: categories,
++      streams: streams,
++      server: base,
++      username: config.username ?? '',
++      password: config.password ?? '',
++    );
++  }
++
+   Future<void> _loadChannels(String version) async {
+-    final text = await _readText(config.playlist);
+-    final playlist = await _parseM3uInBackground(text);
++    final playlist = await _fetchPlaylist();
+     final channels = <_IptvChannel>[];
+     final groups = <String>[];
+     final usedKeys = <String>{};
+-    var position = 0;
++
++    // Drop section dividers; optionally merge quality variants of one channel.
++    final merged = <String, List<IptvPlaylistEntry>>{};
+     for (final e in playlist.entries) {
++      if (isSectionHeader(e)) continue;
++      final (base, _) = splitQuality(e.name);
++      final mergeKey = config.mergeQualities ? '${e.group}\u0000${base.toLowerCase()}' : '${merged.length}';
++      merged.putIfAbsent(mergeKey, () => []).add(e);
++    }
++
++    var position = 0;
++    for (final variants in merged.values) {
++      variants.sort((a, b) => splitQuality(b.name).$2.compareTo(splitQuality(a.name).$2));
++      final e = variants.first;
+       position++;
++      final title = config.mergeQualities && variants.length > 1 ? splitQuality(e.name).$1 : e.name;
+       final group = e.group ?? _ungrouped;
+       if (!groups.contains(group)) groups.add(group);
+-      var key = e.tvgId ?? e.name;
++      var key = e.tvgId ?? title;
+       if (!usedKeys.add(key)) {
+         var n = 2;
+         while (!usedKeys.add('$key#$n')) {
+@@ -294,15 +415,15 @@ class IptvClient implements MediaServerClient {
+           LiveTvChannel(
+             key: key,
+             identifier: e.tvgId ?? key,
+-            title: e.name,
+-            callSign: e.name,
++            title: title,
++            callSign: title,
+             thumb: thumb,
+             number: e.number ?? '$position',
+             lineup: group,
+             serverId: serverId,
+             serverName: config.name,
+           ),
+-          e.url,
++          [for (final v in variants) v.url],
+           group,
+         ),
+       );
+@@ -411,7 +532,7 @@ class _IptvLiveTv implements LiveTvSupport {
+       appLogger.w('IPTV: unknown channel $channelKey');
+       return null;
+     }
+-    return _IptvPlaybackSession(c.url);
++    return _IptvPlaybackSession(c.urls, 0);
+   }
+ 
+   @override
+@@ -437,9 +558,12 @@ class _IptvLiveTv implements LiveTvSupport {
+ /// report. mpv opens it directly, and replacing the file on a zap closes the
+ /// old connection, which single-connection subscriptions rely on.
+ class _IptvPlaybackSession implements LiveTvPlaybackSession {
+-  _IptvPlaybackSession(this.url);
++  _IptvPlaybackSession(this.urls, this.index);
+ 
+-  final String url;
++  final List<String> urls;
++  final int index;
++
++  String get url => urls[index];
+ 
+   @override
+   LiveProgramInfo get program => LiveProgramInfo.none;
+@@ -471,7 +595,14 @@ class _IptvPlaybackSession implements LiveTvPlaybackSession {
+   Future<void> discard() async {}
+ 
+   @override
+-  Future<LiveTvPlaybackSession?> recover({required bool directStream, required bool directStreamAudio}) async => this;
++  Future<LiveTvPlaybackSession?> recover({required bool directStream, required bool directStreamAudio}) async {
++    // A failed stream moves on to the next quality of the same channel, then
++    // wraps back to the best one.
++    if (urls.length < 2) return this;
++    final next = (index + 1) % urls.length;
++    appLogger.i('IPTV: stream failed, trying quality ${next + 1} of ${urls.length}');
++    return _IptvPlaybackSession(urls, next);
++  }
+ }
+ 
+ /// The configured IPTV sources, reloaded when the config file changes.
+@@ -482,6 +613,58 @@ class IptvRegistry {
+ 
+   final Map<String, IptvClient> _clients = {};
+   String? _configVersion;
++  int _storedGeneration = 0;
++
++  static const _prefsKey = 'plezy_plus_iptv_sources';
++
++  /// Sources added in Settings.
++  Future<List<IptvSourceConfig>> storedSources() async {
++    final prefs = await BaseSharedPreferencesService.sharedCache();
++    final raw = prefs.getString(_prefsKey);
++    if (raw == null) return const [];
++    try {
++      final list = jsonDecode(raw);
++      if (list is! List) return const [];
++      return list.map((j) => IptvSourceConfig.fromJson(j, stored: true)).whereType<IptvSourceConfig>().toList();
++    } catch (e) {
++      appLogger.w('IPTV: stored sources are unreadable', error: e);
++      return const [];
++    }
++  }
++
++  /// Adds or replaces (by id) a source in Settings.
++  Future<void> saveSource(IptvSourceConfig source) async {
++    final all = [...await storedSources()];
++    final i = all.indexWhere((s) => s.id == source.id);
++    if (i >= 0) {
++      all[i] = source;
++    } else {
++      all.add(source);
++    }
++    await _writeStored(all);
++  }
++
++  Future<void> removeSource(String id) async => _writeStored([
++    for (final s in await storedSources())
++      if (s.id != id) s,
++  ]);
++
++  Future<void> _writeStored(List<IptvSourceConfig> sources) async {
++    final prefs = await BaseSharedPreferencesService.sharedCache();
++    await prefs.setString(_prefsKey, jsonEncode([for (final s in sources) s.toJson()]));
++    _storedGeneration++;
++  }
++
++  /// Checks a source before it is saved: loads its channel list once.
++  static Future<({int channels, int groups})> test(IptvSourceConfig source) async {
++    final client = IptvClient(source);
++    try {
++      final groups = await client.groups();
++      return (channels: client._channels.length, groups: groups.length);
++    } finally {
++      client.close();
++    }
++  }
+ 
+   static String get configPath {
+     final env = Platform.environment;
+@@ -492,13 +675,13 @@ class IptvRegistry {
+   IptvClient? clientFor(String serverId) => _clients[serverId];
+ 
+   Future<List<IptvClient>> clients() async {
+-    if (!Platform.isLinux) return const [];
+-    final path = configPath;
+-    final version = await _versionOf(path);
++    final path = Platform.isLinux ? configPath : null;
++    final fileVersion = path == null ? 'missing' : await _versionOf(path);
++    final version = '$fileVersion/$_storedGeneration';
+     if (version != _configVersion) {
+       _configVersion = version;
+-      final configs = <IptvSourceConfig>[];
+-      if (version != 'missing') {
++      final configs = <IptvSourceConfig>[...await storedSources()];
++      if (path != null && fileVersion != 'missing') {
+         try {
+           final json = jsonDecode(await File(path).readAsString());
+           final sources = json is Map ? json['sources'] : json;
+diff --git a/lib/iptv/iptv_parsers.dart b/lib/iptv/iptv_parsers.dart
+index 35948c7bc..f8bd02db9 100644
+--- a/lib/iptv/iptv_parsers.dart
++++ b/lib/iptv/iptv_parsers.dart
+@@ -207,3 +207,82 @@ List<IptvProgramme> parseXmltv(String text, {Set<String>? channels, int? from, i
+   }
+   return out;
+ }
++
++// ------------------------------------------------------------------ Xtream
++
++/// Builds a playlist from Xtream Codes `get_live_categories` and
++/// `get_live_streams` responses (decoded JSON), in category order.
++IptvPlaylist xtreamPlaylist({
++  required Object? categories,
++  required Object? streams,
++  required String server,
++  required String username,
++  required String password,
++  String format = 'ts',
++}) {
++  final base = server.endsWith('/') ? server.substring(0, server.length - 1) : server;
++  final names = <String, String>{};
++  final order = <String, int>{};
++  if (categories is List) {
++    for (final c in categories) {
++      if (c is! Map) continue;
++      final id = c['category_id']?.toString();
++      if (id == null) continue;
++      names[id] = (c['category_name']?.toString() ?? '').trim();
++      order[id] = order.length;
++    }
++  }
++  final rows = [
++    if (streams is List)
++      for (final s in streams)
++        if (s is Map && s['stream_id'] != null) s,
++  ];
++  // Category order first, then the provider's own numbering inside each.
++  rows.sort((a, b) {
++    final ca = order[a['category_id']?.toString()] ?? 1 << 30;
++    final cb = order[b['category_id']?.toString()] ?? 1 << 30;
++    if (ca != cb) return ca.compareTo(cb);
++    return (int.tryParse('${a['num']}') ?? 0).compareTo(int.tryParse('${b['num']}') ?? 0);
++  });
++  final u = Uri.encodeComponent(username);
++  final p = Uri.encodeComponent(password);
++  return IptvPlaylist([
++    for (final s in rows)
++      IptvPlaylistEntry(
++        name: (s['name']?.toString() ?? '').trim(),
++        url: '$base/live/$u/$p/${s['stream_id']}.$format',
++        tvgId: _nonEmpty(s['epg_channel_id']?.toString()),
++        logo: _nonEmpty(s['stream_icon']?.toString()),
++        group: _nonEmpty(_cleanGroup(names[s['category_id']?.toString()] ?? '')),
++        number: _nonEmpty(s['num']?.toString()),
++      ),
++  ], guideUrl: '$base/xmltv.php?username=$u&password=$p');
++}
++
++/// '✨ PORTUGAL ✨' → 'PORTUGAL'.
++String _cleanGroup(String s) => s.replaceAll(RegExp(r'^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$', unicode: true), '').trim();
++
++// ------------------------------------------------------------------ names
++
++const _superscripts = {'ᶠ': 'F', 'ᴴ': 'H', 'ᴰ': 'D', 'ᵁ': 'U', 'ˢ': 'S', '⁴': '4', 'ᴷ': 'K'};
++final _qualitySuffix = RegExp(r'\s+(UHD|4K|FHD|HD|SD)$', caseSensitive: false);
++const _qualityRank = {'UHD': 4, '4K': 4, 'FHD': 3, 'HD': 2, 'SD': 1};
++
++/// 'SPORT TV 1 ᶠᴴᴰ' → ('SPORT TV 1', 3). Unmarked names rank as SD.
++(String, int) splitQuality(String name) {
++  var s = name;
++  _superscripts.forEach((k, v) => s = s.replaceAll(k, v));
++  s = s.replaceAll(RegExp(r'\s+'), ' ').trim();
++  final m = _qualitySuffix.firstMatch(s);
++  if (m == null) return (s, 1);
++  return (s.substring(0, m.start).trim(), _qualityRank[m.group(1)!.toUpperCase()]!);
++}
++
++/// Provider section dividers such as '▶️ INFORMACAO ◀️' (dummy streams).
++bool isSectionHeader(IptvPlaylistEntry e) {
++  if (e.tvgId != null) return false;
++  final n = e.name.trim();
++  return n.isNotEmpty &&
++      RegExp(r'^[^\p{L}\p{N}\s]', unicode: true).hasMatch(n) &&
++      RegExp(r'[^\p{L}\p{N}\s]$', unicode: true).hasMatch(n);
++}
+diff --git a/lib/iptv/iptv_settings_screen.dart b/lib/iptv/iptv_settings_screen.dart
+new file mode 100644
+index 000000000..54277774c
+--- /dev/null
++++ b/lib/iptv/iptv_settings_screen.dart
+@@ -0,0 +1,389 @@
++// Settings → IPTV: add, edit and remove IPTV sources (Xtream Codes logins or
++// M3U playlists). Text is chosen by app language here instead of through the
++// app's translation files, which keeps this addition self-contained.
++import 'package:flutter/material.dart';
++import 'package:material_symbols_icons/symbols.dart';
++import 'package:provider/provider.dart';
++
++import '../focus/focusable_button.dart';
++import '../focus/focusable_text_field.dart';
++import '../i18n/strings.g.dart';
++import '../mixins/controller_disposer_mixin.dart';
++import '../providers/multi_server_provider.dart';
++import '../screens/settings/async_form_state_mixin.dart';
++import '../widgets/app_icon.dart';
++import '../widgets/focused_scroll_scaffold.dart';
++import '../widgets/loading_indicator_box.dart';
++import '../widgets/setting_tile.dart';
++import '../widgets/settings_section.dart';
++import 'iptv_client.dart';
++
++String _l(String en, String pt) => LocaleSettings.currentLocale.languageCode == 'pt' ? pt : en;
++
++/// Subtitle for the Settings entry.
++String iptvSettingsSubtitle() => _l('Xtream Codes accounts and M3U playlists', 'Contas Xtream Codes e listas M3U');
++
++void _refreshLiveTv(BuildContext context) {
++  try {
++    context.read<MultiServerProvider>().checkLiveTvAvailability();
++  } catch (_) {
++    // Live TV picks the change up on its next check.
++  }
++}
++
++class IptvSettingsScreen extends StatefulWidget {
++  const IptvSettingsScreen({super.key});
++
++  @override
++  State<IptvSettingsScreen> createState() => _IptvSettingsScreenState();
++}
++
++class _IptvSettingsScreenState extends State<IptvSettingsScreen> {
++  List<IptvSourceConfig> _sources = const [];
++  bool _loaded = false;
++
++  @override
++  void initState() {
++    super.initState();
++    _reload();
++  }
++
++  Future<void> _reload() async {
++    final clients = await IptvRegistry.instance.clients();
++    if (!mounted) return;
++    setState(() {
++      _sources = [for (final c in clients) c.config];
++      _loaded = true;
++    });
++  }
++
++  Future<void> _open(IptvSourceConfig? existing, IptvSourceType type) async {
++    final changed = await Navigator.of(context).push<bool>(
++      MaterialPageRoute(
++        builder: (_) => IptvSourceEditScreen(existing: existing, type: type),
++      ),
++    );
++    if (changed == true) await _reload();
++  }
++
++  String _describe(IptvSourceConfig s) {
++    final kind = s.type == IptvSourceType.xtream ? 'Xtream Codes' : 'M3U';
++    final where = s.type == IptvSourceType.xtream ? Uri.tryParse(s.playlist)?.host ?? s.playlist : s.playlist;
++    final origin = s.stored ? '' : ' · iptv.json';
++    return '$kind · $where$origin';
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final theme = Theme.of(context);
++    return FocusedScrollScaffold(
++      title: const Text('IPTV'),
++      slivers: [
++        SliverToBoxAdapter(
++          child: Padding(
++            padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
++            child: Text(
++              _l(
++                'IPTV channels appear in Live TV, one section per group. Use the folder button there to pick a group.',
++                'Os canais IPTV aparecem em TV ao Vivo, uma secção por grupo. Use o botão da pasta para escolher um grupo.',
++              ),
++              style: theme.textTheme.bodyMedium,
++            ),
++          ),
++        ),
++        SliverToBoxAdapter(
++          child: SettingsGroup(
++            title: _l('Your playlists', 'As suas listas'),
++            children: [
++              if (_loaded && _sources.isEmpty)
++                Padding(
++                  padding: const EdgeInsets.all(16),
++                  child: Text(_l('No IPTV playlists yet.', 'Ainda não há listas IPTV.')),
++                ),
++              for (final s in _sources)
++                SettingNavigationTile(
++                  icon: s.type == IptvSourceType.xtream ? Symbols.live_tv_rounded : Symbols.playlist_play_rounded,
++                  title: s.name,
++                  subtitle: _describe(s),
++                  onTap: s.stored ? () => _open(s, s.type) : null,
++                ),
++            ],
++          ),
++        ),
++        SliverToBoxAdapter(
++          child: SettingsGroup(
++            title: _l('Add', 'Adicionar'),
++            children: [
++              SettingNavigationTile(
++                icon: Symbols.add_link_rounded,
++                title: _l('Add Xtream Codes account', 'Adicionar conta Xtream Codes'),
++                subtitle: _l(
++                  'Server address, username and password',
++                  'Endereço do servidor, utilizador e palavra-passe',
++                ),
++                onTap: () => _open(null, IptvSourceType.xtream),
++              ),
++              SettingNavigationTile(
++                icon: Symbols.playlist_add_rounded,
++                title: _l('Add M3U playlist', 'Adicionar lista M3U'),
++                subtitle: _l('Playlist link and optional guide (XMLTV)', 'Link da lista e guia opcional (XMLTV)'),
++                onTap: () => _open(null, IptvSourceType.m3u),
++              ),
++            ],
++          ),
++        ),
++      ],
++    );
++  }
++}
++
++class IptvSourceEditScreen extends StatefulWidget {
++  final IptvSourceConfig? existing;
++  final IptvSourceType type;
++
++  const IptvSourceEditScreen({super.key, this.existing, required this.type});
++
++  @override
++  State<IptvSourceEditScreen> createState() => _IptvSourceEditScreenState();
++}
++
++class _IptvSourceEditScreenState extends State<IptvSourceEditScreen> with AsyncFormStateMixin, ControllerDisposerMixin {
++  late final _name = createTextEditingController(text: widget.existing?.name ?? '');
++  late final _address = createTextEditingController(text: widget.existing?.playlist ?? '');
++  late final _username = createTextEditingController(text: widget.existing?.username ?? '');
++  late final _password = createTextEditingController(text: widget.existing?.password ?? '');
++  late final _guide = createTextEditingController(text: widget.existing?.guide ?? '');
++  late bool _merge = widget.existing?.mergeQualities ?? true;
++  final _formKey = GlobalKey<FormState>();
++  final _focus = List.generate(8, (i) => FocusNode(debugLabel: 'IptvEdit:$i'));
++  String? _result;
++
++  bool get _xtream => widget.type == IptvSourceType.xtream;
++
++  @override
++  void dispose() {
++    for (final f in _focus) {
++      f.dispose();
++    }
++    super.dispose();
++  }
++
++  String? _required(String? v) => (v == null || v.trim().isEmpty) ? t.addServer.required : null;
++
++  String? _validateAddress(String? v) {
++    final value = v?.trim() ?? '';
++    if (value.isEmpty) return t.addServer.required;
++    if (_xtream && !value.startsWith('http://') && !value.startsWith('https://')) {
++      return _l('Start with http:// or https://', 'Comece por http:// ou https://');
++    }
++    return null;
++  }
++
++  IptvSourceConfig _config() {
++    var address = _address.text.trim();
++    if (_xtream) {
++      // Accept a pasted get.php / player_api.php link and keep the server part.
++      final uri = Uri.tryParse(address);
++      if (uri != null && uri.hasAuthority) {
++        address = uri.replace(path: '', query: null, fragment: null).toString();
++        if (address.endsWith('?')) address = address.substring(0, address.length - 1);
++        if (_username.text.trim().isEmpty && uri.queryParameters['username'] != null) {
++          _username.text = uri.queryParameters['username']!;
++          _password.text = uri.queryParameters['password'] ?? '';
++        }
++      }
++    }
++    final name = _name.text.trim();
++    return IptvSourceConfig(
++      id: widget.existing?.id ?? 'src${DateTime.now().millisecondsSinceEpoch}',
++      name: name.isEmpty ? (_xtream ? (Uri.tryParse(address)?.host ?? 'IPTV') : 'IPTV') : name,
++      type: widget.type,
++      playlist: address,
++      username: _xtream ? _username.text.trim() : null,
++      password: _xtream ? _password.text : null,
++      guide: _guide.text.trim().isEmpty ? null : _guide.text.trim(),
++      mergeQualities: _merge,
++      stored: true,
++    );
++  }
++
++  Future<void> _save() async {
++    if (!(_formKey.currentState?.validate() ?? false)) return;
++    final config = _config();
++    final ok = await runAsync<bool>(
++      () async {
++        final found = await IptvRegistry.test(config);
++        if (found.channels == 0) {
++          throw IptvSourceException(_l('No channels found', 'Nenhum canal encontrado'));
++        }
++        await IptvRegistry.instance.saveSource(config);
++        if (mounted) {
++          setState(
++            () => _result = _l(
++              '${found.channels} channels in ${found.groups} groups',
++              '${found.channels} canais em ${found.groups} grupos',
++            ),
++          );
++        }
++        return true;
++      },
++      errorMapper: (e) {
++        // Only our own messages are shown verbatim; anything else could quote
++        // a URL that carries the login.
++        final detail = e is IptvSourceException ? e.message : e.runtimeType.toString();
++        return _l('Could not load the playlist: $detail', 'Não foi possível carregar a lista: $detail');
++      },
++    );
++    if (ok == true && mounted) {
++      _refreshLiveTv(context);
++      Navigator.of(context).pop(true);
++    }
++  }
++
++  Future<void> _delete() async {
++    final existing = widget.existing;
++    if (existing == null) return;
++    await IptvRegistry.instance.removeSource(existing.id);
++    if (!mounted) return;
++    _refreshLiveTv(context);
++    Navigator.of(context).pop(true);
++  }
++
++  Widget _field(
++    int i,
++    TextEditingController c,
++    String label,
++    IconData icon, {
++    String? Function(String?)? validator,
++    bool obscure = false,
++    TextInputType? keyboard,
++  }) {
++    return Padding(
++      padding: const EdgeInsets.only(bottom: 16),
++      child: FocusableTextFormField(
++        controller: c,
++        focusNode: _focus[i],
++        tvTextInputPresentation: TvTextInputPresentation.flutterOverlay,
++        autofocus: i == 0,
++        keyboardType: keyboard,
++        obscureText: obscure,
++        autocorrect: false,
++        enableSuggestions: false,
++        enabled: !busy,
++        onNavigateDown: () => _focus[i + 1].requestFocus(),
++        onNavigateUp: i == 0 ? null : () => _focus[i - 1].requestFocus(),
++        decoration: InputDecoration(labelText: label, prefixIcon: AppIcon(icon, fill: 1)),
++        validator: validator,
++      ),
++    );
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final theme = Theme.of(context);
++    final title = widget.existing != null
++        ? widget.existing!.name
++        : _xtream
++        ? _l('Xtream Codes account', 'Conta Xtream Codes')
++        : _l('M3U playlist', 'Lista M3U');
++    final fields = <Widget>[
++      _field(0, _name, _l('Name (optional)', 'Nome (opcional)'), Symbols.label_rounded),
++      if (_xtream) ...[
++        _field(
++          1,
++          _address,
++          _l('Server address (http://host:port)', 'Endereço do servidor (http://host:porta)'),
++          Symbols.dns_rounded,
++          validator: _validateAddress,
++          keyboard: TextInputType.url,
++        ),
++        _field(2, _username, _l('Username', 'Utilizador'), Symbols.person_rounded, validator: _required),
++        _field(3, _password, _l('Password', 'Palavra-passe'), Symbols.key_rounded, validator: _required, obscure: true),
++      ] else ...[
++        _field(
++          1,
++          _address,
++          _l('Playlist link or file path', 'Link ou caminho da lista'),
++          Symbols.link_rounded,
++          validator: _validateAddress,
++          keyboard: TextInputType.url,
++        ),
++        // Keep focus indexes contiguous: 2 and 3 are unused for M3U.
++      ],
++      _field(
++        _xtream ? 4 : 2,
++        _guide,
++        _xtream
++            ? _l(
++                'Guide link (optional, default: the provider\'s)',
++                'Link do guia (opcional, por omissão o do fornecedor)',
++              )
++            : _l('Guide link (XMLTV, optional)', 'Link do guia (XMLTV, opcional)'),
++        Symbols.calendar_month_rounded,
++        keyboard: TextInputType.url,
++      ),
++    ];
++    final next = _xtream ? 5 : 3;
++    return FocusedScrollScaffold(
++      title: Text(title),
++      slivers: [
++        SliverPadding(
++          padding: const EdgeInsets.all(16),
++          sliver: SliverToBoxAdapter(
++            child: Form(
++              key: _formKey,
++              child: Column(
++                crossAxisAlignment: CrossAxisAlignment.stretch,
++                children: [
++                  ...fields,
++                  FocusableButton(
++                    focusNode: _focus[next],
++                    useBackgroundFocus: true,
++                    onPressed: busy ? null : () => setState(() => _merge = !_merge),
++                    child: CheckboxListTile(
++                      value: _merge,
++                      onChanged: busy ? null : (v) => setState(() => _merge = v ?? true),
++                      title: Text(_l('Merge HD/FHD versions of a channel', 'Juntar versões HD/FHD do mesmo canal')),
++                      subtitle: Text(
++                        _l(
++                          'Plays the best one and falls back to the others if it fails',
++                          'Reproduz a melhor e recorre às outras se falhar',
++                        ),
++                      ),
++                    ),
++                  ),
++                  const SizedBox(height: 16),
++                  FocusableButton(
++                    focusNode: _focus[next + 1],
++                    useBackgroundFocus: true,
++                    onPressed: busy ? null : _save,
++                    child: FilledButton.icon(
++                      onPressed: busy ? null : _save,
++                      icon: busy ? const LoadingIndicatorBox() : const AppIcon(Symbols.save_rounded, fill: 1),
++                      label: Text(t.common.save),
++                    ),
++                  ),
++                  if (widget.existing != null) ...[
++                    const SizedBox(height: 12),
++                    FocusableButton(
++                      focusNode: _focus[next + 2],
++                      useBackgroundFocus: true,
++                      onPressed: busy ? null : _delete,
++                      child: OutlinedButton.icon(
++                        onPressed: busy ? null : _delete,
++                        icon: const AppIcon(Symbols.delete_rounded),
++                        label: Text(t.common.delete),
++                      ),
++                    ),
++                  ],
++                  if (_result != null) ...[const SizedBox(height: 12), Text(_result!)],
++                  ...buildInlineError(theme),
++                ],
++              ),
++            ),
++          ),
++        ),
++      ],
++    );
++  }
++}
+diff --git a/lib/screens/settings/settings_screen.dart b/lib/screens/settings/settings_screen.dart
+index abfa54576..422e26482 100644
+--- a/lib/screens/settings/settings_screen.dart
++++ b/lib/screens/settings/settings_screen.dart
+@@ -60,6 +60,7 @@ import 'keyboard_shortcuts_screen.dart';
+ import 'logs_screen.dart';
+ import 'playback_settings_screen.dart';
+ import '../profile/profile_switch_screen.dart';
++import '../../iptv/iptv_settings_screen.dart';
+ import 'services_settings_screen.dart';
+ import 'settings_utils.dart';
+ import 'supporter_settings_tile.dart';
+@@ -370,6 +371,13 @@ class _SettingsScreenState extends State<SettingsScreen> with FocusableTab, Moun
+             Navigator.push(context, MaterialPageRoute(builder: (_) => AddConnectionScreen(targetProfile: active)));
+           },
+         ),
++        // plezy-plus: IPTV sources (Xtream Codes / M3U) for Live TV.
++        SettingNavigationTile(
++          icon: Symbols.live_tv_rounded,
++          title: 'IPTV',
++          subtitle: iptvSettingsSubtitle(),
++          destinationBuilder: (_) => const IptvSettingsScreen(),
++        ),
+         _buildProfilesTile(context),
+         if (context.select<AccountPreferencesController, bool>((c) => c.accounts.isNotEmpty))
+           _buildAccountPreferencesTile(context),
+diff --git a/test/iptv/iptv_test.dart b/test/iptv/iptv_test.dart
+index eccfe0f09..c2a943758 100644
+--- a/test/iptv/iptv_test.dart
++++ b/test/iptv/iptv_test.dart
+@@ -93,12 +93,7 @@ void main() {
+       File('${dir.path}/playlist.m3u').writeAsStringSync(_playlist.replaceAll('LOGO', logo.path));
+       File('${dir.path}/epg.xml').writeAsStringSync(_guide);
+       client = IptvClient(
+-        IptvSourceConfig(
+-          id: 'test',
+-          name: 'TV',
+-          playlist: '${dir.path}/playlist.m3u',
+-          guide: '${dir.path}/epg.xml',
+-        ),
++        IptvSourceConfig(id: 'test', name: 'TV', playlist: '${dir.path}/playlist.m3u', guide: '${dir.path}/epg.xml'),
+         favorites: _MemoryFavorites(),
+       );
+     });
+@@ -149,6 +144,101 @@ void main() {
+     });
+   });
+ 
++  group('Xtream and quality merging', () {
++    final categories = [
++      {'category_id': '2', 'category_name': '⚽️ DESPORTO ⚽️'},
++      {'category_id': '1', 'category_name': '✨ PORTUGAL ✨'},
++    ];
++    final streams = [
++      {'stream_id': 11, 'num': 3, 'name': 'SPORT TV 1', 'category_id': '2', 'epg_channel_id': 'SPORT TV1 HD'},
++      {'stream_id': 10, 'num': 1, 'name': 'SPORT TV 1 ᶠᴴᴰ', 'category_id': '2', 'epg_channel_id': 'SPORT TV1 HD'},
++      {'stream_id': 12, 'num': 2, 'name': 'SPORT TV 1 ᴴᴰ', 'category_id': '2', 'epg_channel_id': 'SPORT TV1 HD'},
++      {'stream_id': 20, 'num': 1, 'name': '▶️ INFORMACAO ◀️', 'category_id': '1', 'epg_channel_id': null},
++      {
++        'stream_id': 21,
++        'num': 2,
++        'name': 'RTP 1',
++        'category_id': '1',
++        'epg_channel_id': 'RTP 1 HD',
++        'stream_icon': 'http://i/r.png',
++      },
++    ];
++
++    test('builds a playlist in category order with stream URLs and the guide', () {
++      final p = xtreamPlaylist(
++        categories: categories,
++        streams: streams,
++        server: 'http://h:80/',
++        username: 'u s',
++        password: 'p&w',
++      );
++      expect(p.entries.first.group, 'DESPORTO');
++      expect(p.entries.first.url, 'http://h:80/live/u%20s/p%26w/10.ts');
++      expect(p.entries.last.logo, 'http://i/r.png');
++      expect(p.guideUrl, 'http://h:80/xmltv.php?username=u%20s&password=p%26w');
++    });
++
++    test('quality names and section headers', () {
++      expect(splitQuality('SPORT TV 1 ᶠᴴᴰ'), ('SPORT TV 1', 3));
++      expect(splitQuality('SPORT TV 1 ᴴᴰ'), ('SPORT TV 1', 2));
++      expect(splitQuality('RTP 3 HD'), ('RTP 3', 2));
++      expect(splitQuality('SIC'), ('SIC', 1));
++      expect(isSectionHeader(const IptvPlaylistEntry(name: '▶️ INFORMACAO ◀️', url: 'x')), isTrue);
++      expect(isSectionHeader(const IptvPlaylistEntry(name: 'E! ENTERTAINMENT', url: 'x')), isFalse);
++    });
++
++    test('a client merges variants, skips dividers and falls back through qualities', () async {
++      final dir = await Directory.systemTemp.createTemp('iptv_merge');
++      final p = xtreamPlaylist(
++        categories: categories,
++        streams: streams,
++        server: 'http://h',
++        username: 'u',
++        password: 'p',
++      );
++      final m3u = StringBuffer('#EXTM3U\n');
++      for (final e in p.entries) {
++        m3u.writeln('#EXTINF:-1 tvg-id="${e.tvgId ?? ''}" group-title="${e.group}",${e.name}');
++        m3u.writeln(e.url);
++      }
++      File('${dir.path}/x.m3u').writeAsStringSync(m3u.toString());
++      final client = IptvClient(
++        IptvSourceConfig(id: 'm', name: 'M', playlist: '${dir.path}/x.m3u'),
++        favorites: _MemoryFavorites(),
++      );
++      final channels = await client.liveTv.fetchChannels();
++      expect(channels.map((c) => c.title), ['SPORT TV 1', 'RTP 1']);
++      final session = (await client.liveTv.startPlayback(channels.first.key))!;
++      expect(await session.streamUrlAt(), 'http://h/live/u/p/10.ts');
++      final second = (await session.recover(directStream: true, directStreamAudio: true))!;
++      expect(await second.streamUrlAt(), 'http://h/live/u/p/12.ts');
++      final third = (await second.recover(directStream: true, directStreamAudio: true))!;
++      expect(await third.streamUrlAt(), 'http://h/live/u/p/11.ts');
++      client.close();
++      await dir.delete(recursive: true);
++    });
++
++    test('stored config round-trips through JSON', () {
++      const c = IptvSourceConfig(
++        id: 's1',
++        name: 'Mine',
++        type: IptvSourceType.xtream,
++        playlist: 'http://h:8080',
++        username: 'u',
++        password: 'p',
++        mergeQualities: false,
++        stored: true,
++      );
++      final back = IptvSourceConfig.fromJson(jsonDecode(jsonEncode(c.toJson())), stored: true)!;
++      expect(back, c);
++      expect(
++        IptvSourceConfig.fromJson({'type': 'xtream', 'playlist': 'http://h'}),
++        isNull,
++        reason: 'username required',
++      );
++    });
++  });
++
+   test('config parsing accepts a list or an object', () {
+     final c = IptvSourceConfig.fromJson(jsonDecode('{"playlist": "/x.m3u"}'));
+     expect(c!.id, 'iptv');
+-- 
+2.56.1
+

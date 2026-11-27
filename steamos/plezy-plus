@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+"""plezy-plus: keeps a patched Plezy build installed and up to date.
+
+Each run checks for a new upstream Plezy release, applies the patches in
+patches/ (Game Mode video fallback, IPTV, ...), builds it with the Flutter
+version that release's CI uses, drops the two rebuilt files into the official
+portable release package, verifies the result and installs it where Steam
+launches it. Anything that fails leaves the installed version untouched.
+
+  plezy-plus status            what is installed and what is available
+  plezy-plus update [--force]  build and install the latest release if needed
+  plezy-plus update --version 2.26.0
+  plezy-plus rollback          swap back to the previous installed build
+  plezy-plus package           write the installed build as a .tar.gz to share
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.request
+from pathlib import Path
+
+HOME = Path.home()
+PROJECT = Path(__file__).resolve().parent
+SRC = Path(os.environ.get("PLEZY_PLUS_SRC", HOME / ".local/share/plezy-plus/src"))
+PATCHES = PROJECT / "patches"
+WORK = HOME / ".local/share/plezy-plus"
+INSTALL = Path(os.environ.get("PLEZY_PLUS_INSTALL", HOME / "AppImages/Plezy"))
+PREVIOUS = INSTALL / ".plezy-previous"
+MARKER = ".plezy-plus.json"
+REPO = "edde746/plezy"
+UPSTREAM = f"https://github.com/{REPO}"
+ASSET = "plezy-linux-x64.tar.gz"
+NINJA_URL = "https://github.com/ninja-build/ninja/releases/download/v1.13.1/ninja-linux.zip"
+# A string only the Game Mode patch adds; its absence means the build lost the fix.
+FALLBACK_MARKER = b"falling back to the Flutter-texture path"
+
+
+class Failure(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- helpers
+
+def log(msg: str) -> None:
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+
+
+def run(cmd, *, cwd=None, env=None, logfile: Path | None = None, check=True) -> subprocess.CompletedProcess:
+    if logfile:
+        with open(logfile, "a") as f:
+            f.write(f"\n$ {' '.join(map(str, cmd))}\n")
+            f.flush()
+            p = subprocess.run(cmd, cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT)
+    else:
+        p = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
+    if check and p.returncode != 0:
+        detail = f" (see {logfile})" if logfile else f": {(p.stderr or p.stdout or '').strip()[-800:]}"
+        raise Failure(f"{' '.join(map(str, cmd[:3]))} failed{detail}")
+    return p
+
+
+def notify(title: str, body: str, urgent: bool = False) -> None:
+    if shutil.which("notify-send"):
+        subprocess.run(["notify-send", "-a", "Plezy updater", "-i", "plezy",
+                        "-u", "critical" if urgent else "normal", title, body], check=False)
+
+
+def download(url: str, dest: Path) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    req = urllib.request.Request(url, headers={"User-Agent": "plezy-plus"})
+    with urllib.request.urlopen(req, timeout=600) as r, open(tmp, "wb") as f:
+        shutil.copyfileobj(r, f)
+    tmp.replace(dest)
+    return dest
+
+
+def vkey(v: str) -> tuple:
+    return tuple(int(x) for x in re.findall(r"\d+", v))
+
+
+def patches_digest() -> str:
+    h = hashlib.sha256()
+    for p in sorted(PATCHES.glob("*.patch")):
+        h.update(p.name.encode())
+        h.update(p.read_bytes())
+    return h.hexdigest()[:16]
+
+
+def installed() -> dict:
+    info = {}
+    m = INSTALL / MARKER
+    if m.exists():
+        info = json.loads(m.read_text())
+    vj = INSTALL / "data/flutter_assets/version.json"
+    if vj.exists():
+        info.setdefault("version", json.loads(vj.read_text()).get("version"))
+    return info
+
+
+def latest_release() -> str:
+    req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/releases/latest",
+                                 headers={"User-Agent": "plezy-plus", "Accept": "application/vnd.github+json"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.load(r)["tag_name"]
+
+
+def plezy_running() -> bool:
+    """True when a process is executing the installed Plezy binary (not just naming its path)."""
+    target = (INSTALL / "plezy").resolve()
+    for exe in Path("/proc").glob("[0-9]*/exe"):
+        try:
+            if Path(os.readlink(exe)).resolve() == target:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+# ---------------------------------------------------------------- build steps
+
+def checkout(version: str, logf: Path) -> None:
+    if not (SRC / ".git").exists():
+        run(["git", "clone", UPSTREAM, str(SRC)], logfile=logf)
+    run(["git", "fetch", "--tags", "--force", "origin"], cwd=SRC, logfile=logf)
+    run(["git", "am", "--abort"], cwd=SRC, check=False)
+    run(["git", "reset", "--hard"], cwd=SRC, logfile=logf)
+    run(["git", "checkout", "-B", f"build-{version}", version], cwd=SRC, logfile=logf)
+    patches = sorted(PATCHES.glob("*.patch"))
+    for p in patches:
+        r = run(["git", "am", "-3", "--committer-date-is-author-date", str(p)], cwd=SRC, logfile=logf, check=False)
+        if r.returncode != 0:
+            run(["git", "am", "--abort"], cwd=SRC, check=False)
+            raise Failure(f"patch {p.name} no longer applies to {version}; it needs updating")
+    log(f"applied {len(patches)} patch(es) to {version}")
+
+
+def flutter_for_release(logf: Path) -> Path:
+    found = set()
+    for wf in (SRC / ".github/workflows").glob("*.yml"):
+        found.update(re.findall(r'FLUTTER_VERSION:\s*"?([0-9][0-9.]*)"?', wf.read_text()))
+    if len(found) != 1:
+        raise Failure(f"could not tell which Flutter version this release uses: {sorted(found)}")
+    ver = found.pop()
+    root = WORK / f"flutter-{ver}"
+    if not (root / "bin/flutter").exists():
+        log(f"installing Flutter {ver}")
+        run(["git", "clone", "--depth", "1", "--branch", ver, "https://github.com/flutter/flutter.git", str(root)],
+            logfile=logf)
+        env = {**os.environ, "PATH": f"{root}/bin:{os.environ['PATH']}"}
+        run([f"{root}/bin/flutter", "config", "--no-analytics"], env=env, logfile=logf)
+        run([f"{root}/bin/flutter", "precache", "--linux"], env=env, logfile=logf)
+    return root
+
+
+def libmpv_prefix(logf: Path) -> Path:
+    lock = json.loads((SRC / "mpv-build.lock.json").read_text())
+    key = hashlib.sha256(json.dumps(lock["artifacts"]["linux"], sort_keys=True).encode()).hexdigest()[:12]
+    dest = WORK / f"libmpv-{key}"
+    if not dest.exists():
+        log("fetching Plezy's pinned libmpv")
+        run([sys.executable, "scripts/fetch_linux_libmpv.py", "--dest", str(dest)], cwd=SRC, logfile=logf)
+    return dest
+
+
+def pkgconfig_path(prefix: Path) -> str:
+    dirs = [str(p.parent) for p in prefix.rglob("mpv.pc")]
+    stubs = WORK / "pc-stubs"
+    stubs.mkdir(parents=True, exist_ok=True)
+    path = ":".join(dirs + [str(stubs)])
+    # The prebuilt libmpv lists Ubuntu -dev packages as private requirements. They only
+    # matter for static linking, but Arch's pkg-config refuses to report mpv without
+    # them, so missing ones get an empty stub.
+    for _ in range(10):
+        p = subprocess.run(["pkg-config", "--libs", "mpv"], env={**os.environ, "PKG_CONFIG_PATH": path},
+                           capture_output=True, text=True)
+        missing = re.findall(r"Package '([^']+)', required by", p.stderr)
+        if p.returncode == 0:
+            return path
+        if not missing:
+            raise Failure(f"pkg-config cannot use the prebuilt libmpv: {p.stderr.strip()}")
+        for m in missing:
+            (stubs / f"{m}.pc").write_text(f"Name: {m}\nDescription: build stub for libmpv's private requirement\nVersion: 999\n")
+    raise Failure("pkg-config stubs did not converge")
+
+
+def official_package(version: str, logf: Path) -> Path:
+    base = WORK / "official" / version
+    tree = base / "tree"
+    if not (tree / "plezy").exists():
+        log(f"downloading the official {version} release package")
+        tgz = download(f"{UPSTREAM}/releases/download/{version}/{ASSET}", base / ASSET)
+        shutil.rmtree(tree, ignore_errors=True)
+        tree.mkdir(parents=True)
+        with tarfile.open(tgz) as t:
+            t.extractall(tree, filter="data")
+    return tree
+
+
+def link_extras(prefix: Path, official: Path) -> Path:
+    """Libraries libmpv needs that this system lacks, borrowed from the official bundle for linking only."""
+    extra = WORK / "link-extra"
+    shutil.rmtree(extra, ignore_errors=True)
+    extra.mkdir(parents=True)
+    libmpv = next(prefix.rglob("libmpv.so"))
+    out = run(["ldd", str(libmpv)], env={**os.environ, "LD_LIBRARY_PATH": str(libmpv.parent)}).stdout
+    for name in re.findall(r"^\s*(\S+) => not found", out, re.M):
+        src = official / "lib" / name
+        if not src.exists():
+            raise Failure(f"{name} is needed by libmpv but neither this system nor the official package has it")
+        (extra / name).symlink_to(src)
+    return extra
+
+
+def ensure_ninja() -> Path:
+    bindir = WORK / "bin"
+    if shutil.which("ninja") or (bindir / "ninja").exists():
+        return bindir
+    bindir.mkdir(parents=True, exist_ok=True)
+    z = download(NINJA_URL, bindir / "ninja.zip")
+    run(["unzip", "-o", "-q", str(z), "-d", str(bindir)])
+    z.unlink()
+    return bindir
+
+
+def java_home() -> str | None:
+    for cand in [os.environ.get("JAVA_HOME"), HOME / "development/jdk", "/usr/lib/jvm/default"]:
+        if cand and (Path(cand) / "include/jni.h").exists():
+            return str(cand)
+    return None
+
+
+def build(version: str, logf: Path) -> Path:
+    flutter = flutter_for_release(logf)
+    prefix = libmpv_prefix(logf)
+    official = official_package(version, logf)
+    env = {
+        **os.environ,
+        "PATH": f"{ensure_ninja()}:{flutter}/bin:{os.environ['PATH']}",
+        "PKG_CONFIG_PATH": pkgconfig_path(prefix),
+        "LDFLAGS": f"-Wl,-rpath-link,{link_extras(prefix, official)}",
+    }
+    if jh := java_home():
+        env["JAVA_HOME"] = jh
+    shutil.rmtree(SRC / "build/linux", ignore_errors=True)
+    log(f"building {version} (a few minutes)")
+    run(["flutter", "pub", "get", "--enforce-lockfile", "--no-example"], cwd=SRC, env=env, logfile=logf)
+    run(["flutter", "build", "linux", "--release"], cwd=SRC, env=env, logfile=logf)
+
+    # The official package plus our two rebuilt files: the runner (native video code)
+    # and libapp.so (the compiled Dart app). Every bundled library stays official.
+    stage = WORK / "staging" / version
+    shutil.rmtree(stage, ignore_errors=True)
+    shutil.copytree(official, stage, symlinks=True)
+    bundle = SRC / "build/linux/x64/release/bundle"
+    shutil.copy2(bundle / "plezy", stage / "plezy")
+    shutil.copy2(bundle / "lib/libapp.so", stage / "lib/libapp.so")
+    for f in ("plezy", "plezy.sh"):
+        (stage / f).chmod(0o755)
+    return stage
+
+
+def verify(stage: Path, version: str) -> None:
+    vj = json.loads((stage / "data/flutter_assets/version.json").read_text())
+    if vj.get("version") != version.lstrip("v"):
+        raise Failure(f"staged package reports version {vj.get('version')}, expected {version}")
+    if FALLBACK_MARKER not in (stage / "plezy").read_bytes():
+        raise Failure("the built runner lacks the Game Mode video fallback")
+    for target in [stage / "plezy", stage / "lib/libapp.so"]:
+        out = run(["ldd", str(target)], env={**os.environ, "LD_LIBRARY_PATH": str(stage / "lib")}).stdout
+        if "not found" in out:
+            raise Failure(f"{target.name} has unresolved libraries:\n{out}")
+
+
+def install(stage: Path, info: dict) -> None:
+    parent = INSTALL.parent
+    new, old = parent / (INSTALL.name + ".new"), parent / (INSTALL.name + ".old")
+    for d in (new, old):
+        shutil.rmtree(d, ignore_errors=True)
+    shutil.copytree(stage, new, symlinks=True)
+    (new / MARKER).write_text(json.dumps(info, indent=1))
+    if INSTALL.exists():
+        INSTALL.rename(old)
+        prev_of_old = old / PREVIOUS.name
+        if prev_of_old.exists():
+            shutil.rmtree(prev_of_old)
+        new.rename(INSTALL)
+        old.rename(PREVIOUS)
+    else:
+        new.rename(INSTALL)
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_status(_args) -> int:
+    cur = installed()
+    print(f"installed: {cur.get('version', 'nothing')} "
+          f"({'patched, ' + str(cur.get('patches')) if cur.get('patches') else 'not built by plezy-plus'})")
+    if PREVIOUS.exists():
+        pv = json.loads((PREVIOUS / "data/flutter_assets/version.json").read_text()).get("version")
+        print(f"previous:  {pv} (plezy-plus rollback)")
+    print(f"patches:   {len(list(PATCHES.glob('*.patch')))} ({patches_digest()})")
+    try:
+        print(f"latest:    {latest_release()}")
+    except Exception as e:  # noqa: BLE001
+        print(f"latest:    unknown ({e})")
+    return 0
+
+
+def cmd_update(args) -> int:
+    WORK.mkdir(parents=True, exist_ok=True)
+    logf = WORK / "logs" / f"update-{time.strftime('%Y%m%d-%H%M%S')}.log"
+    logf.parent.mkdir(parents=True, exist_ok=True)
+    version = args.version or latest_release()
+    cur = installed()
+    digest = patches_digest()
+    if not args.force and cur.get("version") == version.lstrip("v") and cur.get("patches") == digest:
+        log(f"Plezy {version} with the current patches is already installed")
+        return 0
+    if not args.force and cur.get("version") and vkey(cur["version"]) > vkey(version):
+        log(f"installed {cur['version']} is newer than {version}; nothing to do")
+        return 0
+    log(f"updating to Plezy {version} (log: {logf})")
+    try:
+        checkout(version, logf)
+        stage = build(version, logf)
+        verify(stage, version)
+        if plezy_running() and not args.now:
+            log("Plezy is open; the new build is ready and will be installed on the next run")
+            return 0
+        install(stage, {"version": version.lstrip("v"), "patches": digest,
+                        "built": time.strftime("%Y-%m-%d %H:%M"), "source": f"{UPSTREAM}/releases/tag/{version}"})
+    except Failure as e:
+        log(f"FAILED: {e}")
+        notify("Plezy update failed", f"Plezy {version}: {e}\nYour current version is untouched.", urgent=True)
+        return 1
+    log(f"installed Plezy {version} (patched) to {INSTALL}")
+    notify("Plezy updated", f"Plezy {version} with Game Mode video and your additions is installed.")
+    return 0
+
+
+def cmd_rollback(_args) -> int:
+    if not PREVIOUS.exists():
+        log("no previous build to roll back to")
+        return 1
+    if plezy_running():
+        log("close Plezy first")
+        return 1
+    parent = INSTALL.parent
+    tmp = parent / (INSTALL.name + ".rollback")
+    shutil.rmtree(tmp, ignore_errors=True)
+    PREVIOUS.rename(tmp)               # previous build out of the current one
+    INSTALL.rename(parent / (INSTALL.name + ".old"))
+    tmp.rename(INSTALL)
+    (parent / (INSTALL.name + ".old")).rename(PREVIOUS)
+    log(f"rolled back; now running {installed().get('version')}, the other build is in {PREVIOUS}")
+    return 0
+
+
+def cmd_package(args) -> int:
+    info = installed()
+    if not info.get("patches"):
+        log("the installed Plezy was not built by plezy-plus; run update first")
+        return 1
+    out_dir = Path(args.out).expanduser() if args.out else WORK / "dist"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out = out_dir / f"plezy-plus-{info['version']}-linux-x64.tar.gz"
+    # Only the app folder: settings, logins and IPTV sources live elsewhere
+    # (~/.local/share/com.edde746.plezy, ~/.config/plezy-plus), never in here.
+    with tarfile.open(out, "w:gz") as t:
+        for item in sorted(INSTALL.iterdir()):
+            if item.name in (PREVIOUS.name,):
+                continue
+            t.add(item, arcname=f"Plezy/{item.name}")
+    log(f"wrote {out} ({out.stat().st_size // (1024 * 1024)} MB)")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(prog="plezy-plus", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status")
+    u = sub.add_parser("update")
+    u.add_argument("--version", help="release tag to build (default: latest)")
+    u.add_argument("--force", action="store_true", help="rebuild even if already installed")
+    u.add_argument("--now", action="store_true", help="install even if Plezy is open")
+    sub.add_parser("rollback")
+    pk = sub.add_parser("package")
+    pk.add_argument("--out", help="output folder (default ~/.local/share/plezy-plus/dist)")
+    args = ap.parse_args()
+    return {"status": cmd_status, "update": cmd_update, "rollback": cmd_rollback, "package": cmd_package}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

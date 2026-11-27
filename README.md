@@ -1,3 +1,16 @@
+> [!NOTE]
+> **plezy-steamos** is an unofficial fork of [Plezy](https://github.com/edde746/plezy) for Linux HTPCs
+> running **Steam Game Mode** (gamescope). It is not affiliated with or supported by the Plezy project;
+> please report issues with these changes here, not upstream.
+>
+> On top of the upstream release it adds:
+> - **Game Mode video**: an X11/XWayland video fallback (upstream needs a native Wayland plane, which gamescope doesn't provide)
+> - **IPTV in Live TV**: M3U/XMLTV playlists and Xtream Codes accounts (Settings → Connections → IPTV), groups, Up/Down zapping, and a TiviMate-style channel banner
+> - a sidebar fix for gamescope's parked cursor
+>
+> The changes are the commits on the `steamos` branch. [`steamos/`](steamos/) holds the updater that
+> rebuilds every new upstream release with them applied. Linux x64 only.
+
 <h1>
   <img src="assets/plezy.png" alt="Plezy Logo" height="24" style="vertical-align: middle;" />
   Plezy
