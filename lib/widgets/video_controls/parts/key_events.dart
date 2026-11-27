@@ -338,6 +338,11 @@ extension _PlexVideoControlsKeyEventMethods on _PlexVideoControlsState {
           if (shouldStartHiddenDirectionalSeek(event)) {
             _hiddenDirectionalSeek(forward: key == LogicalKeyboardKey.arrowRight, isRepeat: event is KeyRepeatEvent);
           }
+        } else if (widget.isLive && (widget.onNext != null || widget.onPrevious != null)) {
+          // Live TV, chrome down: Up/Down zap like a TV remote (Down = next
+          // channel in the guide list, Up = previous). OK still raises the
+          // controls. Repeats are ignored so a held key cannot queue zaps.
+          if (event is KeyDownEvent) (key.isDownKey ? widget.onNext : widget.onPrevious)?.call();
         } else {
           _flushHiddenDirectionalSeek();
           _showControlsWithFocus();

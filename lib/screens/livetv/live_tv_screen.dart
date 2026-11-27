@@ -4,6 +4,8 @@ import '../../media/ids.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:material_symbols_icons/symbols.dart';
+import '../../utils/dialogs.dart' show showOptionPickerDialog;
+import '../../utils/live_tv_grouping.dart' show LiveTvChannelGroup, groupLiveTvChannelsBySource, liveTvChannelSourceKey;
 import 'package:provider/provider.dart';
 
 import '../../exceptions/media_server_exceptions.dart';
@@ -101,13 +103,47 @@ class _LiveTvScreenState extends State<LiveTvScreen>
   bool _favoritesLoaded = false;
   bool _favoritesWritable = false;
 
-  List<LiveTvChannel> get _filteredChannels => filterLiveTvChannelsForFavorites(
-    channels: _channels,
-    favoritesOnly: _showFavoritesOnly,
-    favoritesLoaded: _favoritesLoaded,
-    favorites: _favoriteChannels,
-    sourceForChannel: _sourceForChannel,
-  );
+  List<LiveTvChannel> get _filteredChannels {
+    final channels = filterLiveTvChannelsForFavorites(
+      channels: _channels,
+      favoritesOnly: _showFavoritesOnly,
+      favoritesLoaded: _favoritesLoaded,
+      favorites: _favoriteChannels,
+      sourceForChannel: _sourceForChannel,
+    );
+    final group = _selectedGroup;
+    if (group == null || !_channels.any((c) => liveTvChannelSourceKey(c) == group)) return channels;
+    return [for (final c in channels) if (liveTvChannelSourceKey(c) == group) c];
+  }
+
+  /// The channel group (source) the guide is narrowed to, TiviMate-style; null
+  /// shows every group. Kept for the app session, so returning to Live TV
+  /// opens the group you were in. The player zaps through the guide's list, so
+  /// channel up/down stays inside the group too.
+  static String? _selectedGroup;
+
+  Future<void> _pickGroup() async {
+    final groups = groupLiveTvChannelsBySource(_channels);
+    String labelOf(LiveTvChannelGroup g) => g.channels.first.liveTvSourceTitle ?? g.label;
+    final picked = await showOptionPickerDialog<String>(
+      context,
+      title: t.liveTv.channelsSection,
+      options: [
+        (icon: Symbols.list_rounded, label: t.liveTv.showAllChannels, value: ''),
+        for (final g in groups)
+          (
+            icon: g.key == _selectedGroup ? Symbols.check_rounded : null,
+            label: '${labelOf(g)} (${g.channels.length})',
+            value: g.key,
+          ),
+      ],
+    );
+    if (picked == null || !mounted) return;
+    setState(() => _selectedGroup = picked.isEmpty ? null : picked);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _focusCurrentTab();
+    });
+  }
 
   /// True when the favorites filter removed every loaded channel, so the guide
   /// tab shows an explanatory empty state instead of a bare timeline.
@@ -801,6 +837,13 @@ class _LiveTvScreenState extends State<LiveTvScreen>
                   iconFill: _showFavoritesOnly ? 1.0 : 0.0,
                   tooltip: t.liveTv.favorites,
                   onPressed: _toggleFavoritesFilter,
+                ),
+              if (!isRecordings && groupLiveTvChannelsBySource(_channels).length > 1)
+                FocusableAction(
+                  icon: Symbols.folder_open_rounded,
+                  iconFill: _selectedGroup != null ? 1.0 : 0.0,
+                  tooltip: t.liveTv.channelsSection,
+                  onPressed: _pickGroup,
                 ),
               if (!isRecordings && _showFavoritesOnly && _favoriteChannels.length > 1)
                 FocusableAction(
