@@ -89,6 +89,13 @@ extension _VideoPlayerBuildMethods on VideoPlayerScreenState {
     );
   }
 
+  /// The live channel list entry at [index], or null when out of range.
+  LiveTvChannel? _liveChannelAt(int index) {
+    final channels = widget.live?.channels;
+    if (channels == null || index < 0 || index >= channels.length) return null;
+    return channels[index];
+  }
+
   Widget _buildLoadingSpinner() {
     return Scaffold(
       backgroundColor: Colors.black,
@@ -357,6 +364,16 @@ extension _VideoPlayerBuildMethods on VideoPlayerScreenState {
                   },
                 ),
               ),
+              // plezy-plus: TiviMate-style channel banner on open and on zap.
+              if (widget.isLive && widget.live != null)
+                LiveChannelBanner(
+                  channel: _liveChannelAt(_live.channelIndex) ?? widget.live!.channel,
+                  controlsVisible: _chromeController,
+                  neighbours: [
+                    for (final d in const [1, -1, 2, -2])
+                      ?_liveChannelAt(_live.channelIndex + d),
+                  ],
+                ),
               // Netflix-style auto-play overlay (hidden in PiP mode)
               VideoPlayerPlayNextOverlay(
                 visible: _episode.showPlayNextDialog,
