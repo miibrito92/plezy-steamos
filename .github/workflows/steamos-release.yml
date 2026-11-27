@@ -3,14 +3,18 @@
 # AppImage carries update information for this repository, so Gear Lever and
 # AppImageUpdate offer each new release.
 #
-# Runs daily (picks up new upstream releases), when the patches change, and on
-# demand. A run with nothing new (same upstream version and patch set as the
-# latest release) stops after the first step.
+# Runs every 6 hours (picks up new upstream releases), when the patches change,
+# and on demand. A run with nothing new (same upstream version and patch set as
+# the latest release) stops after the first step.
+#
+# When upstream publishes a version newer than steamos/BASE (the tag the
+# steamos branch sits on), the run also opens an issue that mentions the repo
+# owner, saying whether the patches still applied, so the branch can be moved.
 name: steamos release
 
 on:
   schedule:
-    - cron: "17 6 * * *"
+    - cron: "17 */6 * * *"
   push:
     branches: [steamos]
     paths:
@@ -26,6 +30,7 @@ on:
 
 permissions:
   contents: write
+  issues: write
 
 concurrency:
   group: steamos-release
@@ -61,6 +66,9 @@ jobs:
           FORCE: ${{ inputs.force || 'false' }}
         run: |
           upstream=$(gh api repos/edde746/plezy/releases/latest --jq .tag_name)
+          base=$(cat steamos/BASE)
+          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
+          if [[ "$upstream" != "$base" ]]; then echo "new_upstream=true" >> "$GITHUB_OUTPUT"; fi
           digest=$(python3 steamos/plezy-plus digest)
           marker="<!-- steamos-build: $upstream $digest -->"
           latest_body=$(gh release view --json body --jq .body 2>/dev/null || true)
@@ -75,7 +83,6 @@ jobs:
           echo "Will release $tag (patch set $digest)"
           {
             echo "build=true"
-            echo "upstream=$upstream"
             echo "tag=$tag"
             echo "marker=$marker"
           } >> "$GITHUB_OUTPUT"
@@ -104,6 +111,7 @@ jobs:
           exit 1
 
       - name: Build Plezy ${{ steps.plan.outputs.upstream }} with the patches
+        id: build
         if: steps.plan.outputs.build == 'true'
         run: python3 steamos/plezy-plus build --version "${{ steps.plan.outputs.upstream }}" --out "$RUNNER_TEMP/Plezy" --print-log
 
@@ -131,6 +139,7 @@ jobs:
           ls -l dist
 
       - name: Publish release ${{ steps.plan.outputs.tag }}
+        id: publish
         if: steps.plan.outputs.build == 'true'
         env:
           UPSTREAM: ${{ steps.plan.outputs.upstream }}
@@ -149,3 +158,39 @@ jobs:
             --title "Plezy $UPSTREAM for Steam Game Mode ($TAG)" \
             --notes-file notes.md \
             --latest
+
+      # Once per upstream version: an issue that mentions the owner (mentions
+      # always notify), with what this run managed.
+      - name: Tell the owner about the new upstream version
+        if: always() && steps.plan.outputs.new_upstream == 'true'
+        env:
+          UPSTREAM: ${{ steps.plan.outputs.upstream }}
+          TAG: ${{ steps.plan.outputs.tag }}
+          BUILD: ${{ steps.plan.outputs.build }}
+          BUILT: ${{ steps.build.outcome }}
+          PUBLISHED: ${{ steps.publish.outcome }}
+          OWNER: ${{ github.repository_owner }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Plezy $UPSTREAM is out"
+          if gh issue list --state all --search "\"$title\" in:title" --json title --jq '.[].title' | grep -qxF "$title"; then
+            echo "Issue already exists."
+            exit 0
+          fi
+          if [[ "$PUBLISHED" == "success" ]]; then
+            status="✅ The patches still apply. **$TAG** is built and released: https://github.com/${GITHUB_REPOSITORY}/releases/tag/$TAG"
+            todo="Move the \`steamos\` branch onto \`$UPSTREAM\` (rebase, re-export \`steamos/patches\`, set \`steamos/BASE\`), then close this issue."
+          elif [[ "$BUILD" != "true" ]]; then
+            status="ℹ️ Nothing was built in this run: the latest release already covers $UPSTREAM with the current patches."
+            todo="Move the \`steamos\` branch onto \`$UPSTREAM\` and set \`steamos/BASE\`, then close this issue."
+          else
+            status="❌ No release: the build failed (build step: ${BUILT:-skipped}). Most likely a patch no longer applies to $UPSTREAM. Log: $RUN_URL"
+            todo="Rebase the \`steamos\` branch onto \`$UPSTREAM\`, fix the conflicting patch, re-export \`steamos/patches\` and set \`steamos/BASE\`. The push builds the release."
+          fi
+          gh issue create --title "$title" --body "@$OWNER Plezy **$UPSTREAM** was released upstream: https://github.com/edde746/plezy/releases/tag/$UPSTREAM
+
+          $status
+
+          **To do:** $todo
+
+          _Opened by the steamos release workflow ($RUN_URL)._"
