@@ -90,9 +90,22 @@ extension _VideoPlayerBuildMethods on VideoPlayerScreenState {
   }
 
   Widget _buildLoadingSpinner() {
-    return const Scaffold(
+    return Scaffold(
       backgroundColor: Colors.black,
-      body: Center(child: PlayerLoadingIndicator()),
+      body: Stack(
+        children: [
+          // Linux texture fallback: the player finishes starting only after
+          // Flutter has drawn its video texture once (see
+          // PlayerBase.pendingFallbackTexture), so draw it behind the spinner.
+          Positioned.fill(
+            child: ValueListenableBuilder<int?>(
+              valueListenable: PlayerBase.pendingFallbackTexture,
+              builder: (context, id, _) => id == null ? const SizedBox.shrink() : Texture(textureId: id),
+            ),
+          ),
+          const Center(child: PlayerLoadingIndicator()),
+        ],
+      ),
     );
   }
 

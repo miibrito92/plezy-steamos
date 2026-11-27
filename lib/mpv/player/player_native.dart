@@ -271,7 +271,18 @@ class PlayerNative extends PlayerBase {
         if (Platform.isAndroid) 'logLevel': _requestedLogLevel,
         'instanceId': nativeInstanceId,
       });
-      if (result != true) {
+      if (result is int) {
+        // Linux texture fallback (no Wayland video plane, e.g. XWayland under
+        // gamescope): the native side returns the texture id at once; playback
+        // waits until the GPU bootstrap reports the texture usable.
+        setTextureId(result);
+        PlayerBase.pendingFallbackTexture.value = result;
+        try {
+          await invoke('waitForVideoReady');
+        } finally {
+          if (PlayerBase.pendingFallbackTexture.value == result) PlayerBase.pendingFallbackTexture.value = null;
+        }
+      } else if (result != true) {
         throw const PlayerInitializationException();
       }
       if (_nativeCoreUnavailable) throw StateError('Player was disposed during initialization');
@@ -318,6 +329,10 @@ class PlayerNative extends PlayerBase {
       if (_nativeCoreUnavailable) throw StateError('Player was disposed during initialization');
       initialized = true;
     } catch (e) {
+      // A texture published provisionally (Linux fallback) is not usable if
+      // initialization aborted; drop it so the Video widget stops keying off
+      // it and falls back to its other surface path.
+      setTextureId(null);
       _initFuture = null;
       if (!_nativeCoreUnavailable) {
         errorController.add(PlayerError(e.toString(), cause: PlayerError.playerInitFailed));
