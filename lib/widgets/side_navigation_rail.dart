@@ -948,7 +948,12 @@ class SideNavigationRailState extends State<SideNavigationRail> with MountedSetS
           },
           child: MouseRegion(
             cursor: isCollapsed ? SystemMouseCursors.click : MouseCursor.defer,
-            onEnter: (_) => _onHoverEnter(),
+            // Expand on real pointer movement only. A pointer that is merely
+            // resting over the rail when it appears (gamescope parks its hidden
+            // cursor at the left edge in Steam Game Mode) must not open it.
+            onHover: (event) {
+              if (event.delta != Offset.zero) _onHoverEnter();
+            },
             onExit: (_) => _onHoverExit(),
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
