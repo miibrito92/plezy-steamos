@@ -60,6 +60,7 @@ import 'keyboard_shortcuts_screen.dart';
 import 'logs_screen.dart';
 import 'playback_settings_screen.dart';
 import '../profile/profile_switch_screen.dart';
+import '../../iptv/iptv_settings_screen.dart';
 import 'services_settings_screen.dart';
 import 'settings_utils.dart';
 import 'supporter_settings_tile.dart';
@@ -369,6 +370,13 @@ class _SettingsScreenState extends State<SettingsScreen> with FocusableTab, Moun
             final active = context.read<ActiveProfileProvider>().active;
             Navigator.push(context, MaterialPageRoute(builder: (_) => AddConnectionScreen(targetProfile: active)));
           },
+        ),
+        // plezy-plus: IPTV sources (Xtream Codes / M3U) for Live TV.
+        SettingNavigationTile(
+          icon: Symbols.live_tv_rounded,
+          title: 'IPTV',
+          subtitle: iptvSettingsSubtitle(),
+          destinationBuilder: (_) => const IptvSettingsScreen(),
         ),
         _buildProfilesTile(context),
         if (context.select<AccountPreferencesController, bool>((c) => c.accounts.isNotEmpty))

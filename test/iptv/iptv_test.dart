@@ -93,12 +93,7 @@ void main() {
       File('${dir.path}/playlist.m3u').writeAsStringSync(_playlist.replaceAll('LOGO', logo.path));
       File('${dir.path}/epg.xml').writeAsStringSync(_guide);
       client = IptvClient(
-        IptvSourceConfig(
-          id: 'test',
-          name: 'TV',
-          playlist: '${dir.path}/playlist.m3u',
-          guide: '${dir.path}/epg.xml',
-        ),
+        IptvSourceConfig(id: 'test', name: 'TV', playlist: '${dir.path}/playlist.m3u', guide: '${dir.path}/epg.xml'),
         favorites: _MemoryFavorites(),
       );
     });
@@ -146,6 +141,101 @@ void main() {
 
     test('other server calls are reported as unsupported', () {
       expect(() => client.fetchLibraries(), throwsUnsupportedError);
+    });
+  });
+
+  group('Xtream and quality merging', () {
+    final categories = [
+      {'category_id': '2', 'category_name': '⚽️ DESPORTO ⚽️'},
+      {'category_id': '1', 'category_name': '✨ PORTUGAL ✨'},
+    ];
+    final streams = [
+      {'stream_id': 11, 'num': 3, 'name': 'SPORT TV 1', 'category_id': '2', 'epg_channel_id': 'SPORT TV1 HD'},
+      {'stream_id': 10, 'num': 1, 'name': 'SPORT TV 1 ᶠᴴᴰ', 'category_id': '2', 'epg_channel_id': 'SPORT TV1 HD'},
+      {'stream_id': 12, 'num': 2, 'name': 'SPORT TV 1 ᴴᴰ', 'category_id': '2', 'epg_channel_id': 'SPORT TV1 HD'},
+      {'stream_id': 20, 'num': 1, 'name': '▶️ INFORMACAO ◀️', 'category_id': '1', 'epg_channel_id': null},
+      {
+        'stream_id': 21,
+        'num': 2,
+        'name': 'RTP 1',
+        'category_id': '1',
+        'epg_channel_id': 'RTP 1 HD',
+        'stream_icon': 'http://i/r.png',
+      },
+    ];
+
+    test('builds a playlist in category order with stream URLs and the guide', () {
+      final p = xtreamPlaylist(
+        categories: categories,
+        streams: streams,
+        server: 'http://h:80/',
+        username: 'u s',
+        password: 'p&w',
+      );
+      expect(p.entries.first.group, 'DESPORTO');
+      expect(p.entries.first.url, 'http://h:80/live/u%20s/p%26w/10.ts');
+      expect(p.entries.last.logo, 'http://i/r.png');
+      expect(p.guideUrl, 'http://h:80/xmltv.php?username=u%20s&password=p%26w');
+    });
+
+    test('quality names and section headers', () {
+      expect(splitQuality('SPORT TV 1 ᶠᴴᴰ'), ('SPORT TV 1', 3));
+      expect(splitQuality('SPORT TV 1 ᴴᴰ'), ('SPORT TV 1', 2));
+      expect(splitQuality('RTP 3 HD'), ('RTP 3', 2));
+      expect(splitQuality('SIC'), ('SIC', 1));
+      expect(isSectionHeader(const IptvPlaylistEntry(name: '▶️ INFORMACAO ◀️', url: 'x')), isTrue);
+      expect(isSectionHeader(const IptvPlaylistEntry(name: 'E! ENTERTAINMENT', url: 'x')), isFalse);
+    });
+
+    test('a client merges variants, skips dividers and falls back through qualities', () async {
+      final dir = await Directory.systemTemp.createTemp('iptv_merge');
+      final p = xtreamPlaylist(
+        categories: categories,
+        streams: streams,
+        server: 'http://h',
+        username: 'u',
+        password: 'p',
+      );
+      final m3u = StringBuffer('#EXTM3U\n');
+      for (final e in p.entries) {
+        m3u.writeln('#EXTINF:-1 tvg-id="${e.tvgId ?? ''}" group-title="${e.group}",${e.name}');
+        m3u.writeln(e.url);
+      }
+      File('${dir.path}/x.m3u').writeAsStringSync(m3u.toString());
+      final client = IptvClient(
+        IptvSourceConfig(id: 'm', name: 'M', playlist: '${dir.path}/x.m3u'),
+        favorites: _MemoryFavorites(),
+      );
+      final channels = await client.liveTv.fetchChannels();
+      expect(channels.map((c) => c.title), ['SPORT TV 1', 'RTP 1']);
+      final session = (await client.liveTv.startPlayback(channels.first.key))!;
+      expect(await session.streamUrlAt(), 'http://h/live/u/p/10.ts');
+      final second = (await session.recover(directStream: true, directStreamAudio: true))!;
+      expect(await second.streamUrlAt(), 'http://h/live/u/p/12.ts');
+      final third = (await second.recover(directStream: true, directStreamAudio: true))!;
+      expect(await third.streamUrlAt(), 'http://h/live/u/p/11.ts');
+      client.close();
+      await dir.delete(recursive: true);
+    });
+
+    test('stored config round-trips through JSON', () {
+      const c = IptvSourceConfig(
+        id: 's1',
+        name: 'Mine',
+        type: IptvSourceType.xtream,
+        playlist: 'http://h:8080',
+        username: 'u',
+        password: 'p',
+        mergeQualities: false,
+        stored: true,
+      );
+      final back = IptvSourceConfig.fromJson(jsonDecode(jsonEncode(c.toJson())), stored: true)!;
+      expect(back, c);
+      expect(
+        IptvSourceConfig.fromJson({'type': 'xtream', 'playlist': 'http://h'}),
+        isNull,
+        reason: 'username required',
+      );
     });
   });
 

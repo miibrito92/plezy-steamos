@@ -207,3 +207,82 @@ List<IptvProgramme> parseXmltv(String text, {Set<String>? channels, int? from, i
   }
   return out;
 }
+
+// ------------------------------------------------------------------ Xtream
+
+/// Builds a playlist from Xtream Codes `get_live_categories` and
+/// `get_live_streams` responses (decoded JSON), in category order.
+IptvPlaylist xtreamPlaylist({
+  required Object? categories,
+  required Object? streams,
+  required String server,
+  required String username,
+  required String password,
+  String format = 'ts',
+}) {
+  final base = server.endsWith('/') ? server.substring(0, server.length - 1) : server;
+  final names = <String, String>{};
+  final order = <String, int>{};
+  if (categories is List) {
+    for (final c in categories) {
+      if (c is! Map) continue;
+      final id = c['category_id']?.toString();
+      if (id == null) continue;
+      names[id] = (c['category_name']?.toString() ?? '').trim();
+      order[id] = order.length;
+    }
+  }
+  final rows = [
+    if (streams is List)
+      for (final s in streams)
+        if (s is Map && s['stream_id'] != null) s,
+  ];
+  // Category order first, then the provider's own numbering inside each.
+  rows.sort((a, b) {
+    final ca = order[a['category_id']?.toString()] ?? 1 << 30;
+    final cb = order[b['category_id']?.toString()] ?? 1 << 30;
+    if (ca != cb) return ca.compareTo(cb);
+    return (int.tryParse('${a['num']}') ?? 0).compareTo(int.tryParse('${b['num']}') ?? 0);
+  });
+  final u = Uri.encodeComponent(username);
+  final p = Uri.encodeComponent(password);
+  return IptvPlaylist([
+    for (final s in rows)
+      IptvPlaylistEntry(
+        name: (s['name']?.toString() ?? '').trim(),
+        url: '$base/live/$u/$p/${s['stream_id']}.$format',
+        tvgId: _nonEmpty(s['epg_channel_id']?.toString()),
+        logo: _nonEmpty(s['stream_icon']?.toString()),
+        group: _nonEmpty(_cleanGroup(names[s['category_id']?.toString()] ?? '')),
+        number: _nonEmpty(s['num']?.toString()),
+      ),
+  ], guideUrl: '$base/xmltv.php?username=$u&password=$p');
+}
+
+/// '✨ PORTUGAL ✨' → 'PORTUGAL'.
+String _cleanGroup(String s) => s.replaceAll(RegExp(r'^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$', unicode: true), '').trim();
+
+// ------------------------------------------------------------------ names
+
+const _superscripts = {'ᶠ': 'F', 'ᴴ': 'H', 'ᴰ': 'D', 'ᵁ': 'U', 'ˢ': 'S', '⁴': '4', 'ᴷ': 'K'};
+final _qualitySuffix = RegExp(r'\s+(UHD|4K|FHD|HD|SD)$', caseSensitive: false);
+const _qualityRank = {'UHD': 4, '4K': 4, 'FHD': 3, 'HD': 2, 'SD': 1};
+
+/// 'SPORT TV 1 ᶠᴴᴰ' → ('SPORT TV 1', 3). Unmarked names rank as SD.
+(String, int) splitQuality(String name) {
+  var s = name;
+  _superscripts.forEach((k, v) => s = s.replaceAll(k, v));
+  s = s.replaceAll(RegExp(r'\s+'), ' ').trim();
+  final m = _qualitySuffix.firstMatch(s);
+  if (m == null) return (s, 1);
+  return (s.substring(0, m.start).trim(), _qualityRank[m.group(1)!.toUpperCase()]!);
+}
+
+/// Provider section dividers such as '▶️ INFORMACAO ◀️' (dummy streams).
+bool isSectionHeader(IptvPlaylistEntry e) {
+  if (e.tvgId != null) return false;
+  final n = e.name.trim();
+  return n.isNotEmpty &&
+      RegExp(r'^[^\p{L}\p{N}\s]', unicode: true).hasMatch(n) &&
+      RegExp(r'[^\p{L}\p{N}\s]$', unicode: true).hasMatch(n);
+}
