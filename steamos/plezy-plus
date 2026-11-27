@@ -198,7 +198,7 @@ def pkgconfig_path(prefix: Path) -> str:
         if not missing:
             raise Failure(f"pkg-config cannot use the prebuilt libmpv: {p.stderr.strip()}")
         for m in missing:
-            (stubs / f"{m}.pc").write_text(f"Name: {m}\nDescription: build stub for libmpv's private requirement\nVersion: 999\n")
+            (stubs / f"{m}.pc").write_text(f"Name: {m}\nDescription: build stub for libmpv's private requirement\nVersion: 99999999\n")
     raise Failure("pkg-config stubs did not converge")
 
 
