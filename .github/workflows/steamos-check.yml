@@ -1,0 +1,104 @@
+# Checks whether the patches still fit new Plezy releases. Publishes nothing:
+# this is a personal fork, and Plezy's TRADEMARKS.md does not allow public
+# builds under its name.
+#
+# When upstream publishes a version other than steamos/BASE (the tag the steamos
+# branch sits on), the run builds it with the patches and opens one issue that
+# mentions the repo owner with the result.
+name: steamos check
+
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: steamos-release
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  # git am needs a committer for the patches it applies.
+  GIT_COMMITTER_NAME: plezy-steamos
+  GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+  PLEZY_PLUS_SRC: ${{ github.workspace }}/../plezy-src
+  APT_PACKAGES: >
+    clang cmake meson ninja-build pkg-config nasm libgtk-3-dev libevdev-dev liblzma-dev
+    libstdc++-12-dev libasound2-dev libass-dev libfreetype-dev libfontconfig-dev libfribidi-dev
+    libharfbuzz-dev libepoxy-dev libegl-dev libgl-dev libgnutls28-dev libpipewire-0.3-dev
+    libva-dev libvdpau-dev libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev
+    libxss-dev libxpresent-dev libxkbcommon-dev libpulse-dev libdbus-1-dev libdrm-dev
+    libdisplay-info-dev libgbm-dev libwayland-dev wayland-protocols liblcms2-dev libmujs-dev
+    liblua5.2-dev libcurl4-openssl-dev zstd
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: New upstream version?
+        id: plan
+        run: |
+          upstream=$(gh api repos/edde746/plezy/releases/latest --jq .tag_name)
+          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
+          echo "build=false" >> "$GITHUB_OUTPUT"
+          if [[ "$upstream" == "$(cat steamos/BASE)" ]]; then exit 0; fi
+          if gh issue list --state all --limit 500 --json title --jq '.[].title' | grep -qxF "Plezy $upstream is out"; then
+            echo "Already reported."
+            exit 0
+          fi
+          echo "build=true" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Flutter and libmpv
+        if: steps.plan.outputs.build == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.local/share/plezy-plus/flutter-*
+            ~/.local/share/plezy-plus/libmpv-*
+            ~/.pub-cache
+          key: plezy-plus-${{ steps.plan.outputs.upstream }}
+          restore-keys: plezy-plus-
+
+      - name: Install build dependencies
+        if: steps.plan.outputs.build == 'true'
+        run: |
+          read -r -a packages <<< "$APT_PACKAGES"
+          for attempt in 1 2 3; do
+            sudo apt-get update -o Acquire::Retries=3 \
+              && sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 "${packages[@]}" \
+              && exit 0
+            sleep $((attempt * 15))
+          done
+          exit 1
+
+      - name: Build Plezy ${{ steps.plan.outputs.upstream }} with the patches
+        id: build
+        if: steps.plan.outputs.build == 'true'
+        run: python3 steamos/plezy-plus build --version "${{ steps.plan.outputs.upstream }}" --out "$RUNNER_TEMP/Plezy" --print-log
+
+      # Once per upstream version. The mention is what notifies the owner.
+      - name: Tell the owner about the new upstream version
+        if: always() && steps.plan.outputs.build == 'true'
+        env:
+          UPSTREAM: ${{ steps.plan.outputs.upstream }}
+          BUILT: ${{ steps.build.outcome }}
+          OWNER: ${{ github.repository_owner }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [[ "$BUILT" == "success" ]]; then
+            status="✅ The patches still apply and it builds. The daily updater on the PC installs it by itself; run \`plezy-plus apk\` for new Android APKs."
+          else
+            status="❌ It did not build (build step: ${BUILT:-skipped}); a patch may no longer apply. Log: $RUN_URL"
+          fi
+          gh issue create --title "Plezy $UPSTREAM is out" --body "@$OWNER Plezy **$UPSTREAM** was released upstream: https://github.com/edde746/plezy/releases/tag/$UPSTREAM
+
+          $status
+
+          _Opened by $RUN_URL._"

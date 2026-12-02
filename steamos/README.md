@@ -36,7 +36,7 @@ and raise a desktop notification. Logs: `~/.local/share/plezy-plus/logs/`.
 ~/Projects/plezy-steamos/steamos/plezy-plus update            # latest release, if not installed yet
 ~/Projects/plezy-steamos/steamos/plezy-plus update --force    # rebuild anyway (e.g. after editing patches)
 ~/Projects/plezy-steamos/steamos/plezy-plus rollback          # swap back to the previous build
-~/Projects/plezy-steamos/steamos/plezy-plus package           # .tar.gz of the installed build, to share
+~/Projects/plezy-steamos/steamos/plezy-plus package           # .tar.gz of the installed build
 ```
 
 Daily timer: `systemctl --user list-timers plezy-plus.timer`.
@@ -74,25 +74,31 @@ git rebase --onto <new-tag> 2.26.0 steamos     # resolve conflicts, git rebase -
 
 Changes are picked up the next time Live TV checks its sources (app start or a server reconnect).
 
-## Releases (for everyone else)
+## Personal use only
 
-`.github/workflows/steamos-release.yml` runs every 6 hours, whenever the patches change, and on demand
-(Actions → steamos release → Run workflow). When upstream has a release that isn't built yet,
-or the patches changed, it runs `plezy-plus build`, wraps the result with upstream's own
-AppImage script (update information pointing at this repo), and publishes
-`<upstream>-steamos.<n>` with the AppImage, its `.zsync`, a tarball and `SHA256SUMS`.
-Release notes come from `steamos/release-notes.md`. Gear Lever and AppImageUpdate see each new release.
+There are no public releases: Plezy's `TRADEMARKS.md` requires a fork distributed beyond personal
+use to have its own name, icons, link scheme and services.
 
-When upstream releases a version newer than `steamos/BASE`, the workflow opens an issue
-"Plezy <version> is out" that @mentions the repo owner, saying whether the patches still applied
-(and the release went out) or the branch needs fixing.
+`.github/workflows/steamos-check.yml` checks for new upstream versions (scheduled every 6 hours; GitHub
+often runs it only once or twice a day). For a version other than `steamos/BASE` it test-builds the
+patches and opens one issue that @mentions the owner. GitHub pauses scheduled workflows after 60 days
+without commits; re-enable it from the Actions tab.
 
-GitHub pauses scheduled workflows after 60 days with no commits. If that happens, re-enable it
-from the Actions tab.
+## Android APKs (phone and TV)
 
-## Sharing a local build
+```bash
+steamos/plezy-plus apk        # writes plezy-personal-<version>-<abi>.apk to ~/.local/share/plezy-plus/dist
+```
+
+`arm64-v8a` is for phones and newer TV boxes, `armeabi-v7a` for 32-bit TV devices. The app ID is
+`com.edde746.plezy.personal`, so it installs next to the official app. Needs a JDK in
+`~/.local/share/plezy-plus/jdk21` and the Android SDK in `~/.local/share/plezy-plus/android-sdk`.
+Signed with `~/.config/plezy-plus/android.jks` (password in `android-key.properties`): back both up,
+since updates only install over an app signed with the same key. Never commit them.
+
+## Copying a local build to another of your machines
 
 `plezy-plus package` writes `~/.local/share/plezy-plus/dist/plezy-plus-<version>-linux-x64.tar.gz`
-(the app folder only: no settings, logins or IPTV sources). They unpack it, run `Plezy/plezy.sh`
+(the app folder only: no settings, logins or IPTV sources). Unpack it, run `Plezy/plezy.sh`
 (add it to Steam as a non-Steam game for Game Mode), then Settings → Connections → IPTV →
-Add Xtream Codes account. They get updates only from a new package (or by running plezy-plus themselves).
+Add Xtream Codes account. It updates only from a new package (or by running plezy-plus there).

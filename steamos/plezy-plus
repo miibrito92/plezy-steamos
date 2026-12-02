@@ -13,6 +13,7 @@ launches it. Anything that fails leaves the installed version untouched.
   plezy-plus rollback          swap back to the previous installed build
   plezy-plus package           write the installed build as a .tar.gz to share
   plezy-plus build --out DIR   build without installing (used by the release workflow)
+  plezy-plus apk               build the Android phone/TV APKs into ~/.local/share/plezy-plus/dist
   plezy-plus digest            fingerprint of the patches and build flags
 """
 from __future__ import annotations
@@ -22,6 +23,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -242,7 +244,7 @@ def ensure_ninja() -> Path:
 
 
 def java_home() -> str | None:
-    for cand in [os.environ.get("JAVA_HOME"), HOME / "development/jdk", "/usr/lib/jvm/default"]:
+    for cand in [os.environ.get("JAVA_HOME"), WORK / "jdk21", HOME / "development/jdk", "/usr/lib/jvm/default"]:
         if cand and (Path(cand) / "include/jni.h").exists():
             return str(cand)
     return None
@@ -396,6 +398,95 @@ def cmd_package(args) -> int:
     return 0
 
 
+# The APK gets its own application ID so it installs next to the official app.
+APK_ID = "com.edde746.plezy.personal"
+APK_ID_EDITS = {
+    "android/app/build.gradle.kts": [('applicationId = "com.edde746.plezy"', f'applicationId = "{APK_ID}"')],
+    "android/app/src/main/AndroidManifest.xml": [
+        ('"com.edde746.plezy.fileprovider"', f'"{APK_ID}.fileprovider"'),
+        ('"com.edde746.plezy.systemshelf.artwork"', f'"{APK_ID}.systemshelf.artwork"'),
+    ],
+    "android/app/src/main/kotlin/com/edde746/plezy/ExternalPlayerChannel.kt": [
+        ('"com.edde746.plezy.fileprovider"', f'"{APK_ID}.fileprovider"')],
+    "android/app/src/main/kotlin/com/edde746/plezy/watchnext/SystemShelfArtworkProvider.kt": [
+        ('"com.edde746.plezy.systemshelf.artwork"', f'"{APK_ID}.systemshelf.artwork"')],
+}
+KEY_DIR = HOME / ".config/plezy-plus"
+
+
+def signing_properties(jh: str) -> str:
+    """key.properties for our own signing key, created once. Losing it means reinstalling the app."""
+    store, props = KEY_DIR / "android.jks", KEY_DIR / "android-key.properties"
+    if store.exists() != props.exists():
+        raise Failure(f"{store} and {props} must exist together; restore the missing one")
+    if not store.exists():
+        KEY_DIR.mkdir(parents=True, exist_ok=True)
+        pw = secrets.token_urlsafe(24)
+        # The password goes through the environment so it never shows in a process list or log.
+        r = subprocess.run([f"{jh}/bin/keytool", "-genkeypair", "-keystore", str(store), "-alias", "plezy",
+                            "-keyalg", "RSA", "-keysize", "4096", "-validity", "10000",
+                            "-dname", "CN=plezy personal build", "-storepass:env", "PLEZY_KEY_PW",
+                            "-keypass:env", "PLEZY_KEY_PW"],
+                           env={**os.environ, "PLEZY_KEY_PW": pw}, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise Failure("keytool could not create the signing key")
+        store.chmod(0o600)
+        props.touch(mode=0o600)
+        props.write_text(f"storePassword={pw}\nkeyPassword={pw}\nkeyAlias=plezy\nstoreFile={store}\n")
+    return props.read_text()
+
+
+def cmd_apk(args) -> int:
+    logf = WORK / "logs" / f"apk-{time.strftime('%Y%m%d-%H%M%S')}.log"
+    logf.parent.mkdir(parents=True, exist_ok=True)
+    version = args.version or latest_release()
+    key_file = SRC / "android/key.properties"
+    log(f"building Android APKs for Plezy {version} (log: {logf})")
+    try:
+        sdk, jh = WORK / "android-sdk", java_home()
+        if not jh or not (sdk / "platform-tools").exists():
+            raise Failure(f"needs a JDK and the Android SDK in {sdk}")
+        checkout(version, logf)
+        for name, edits in APK_ID_EDITS.items():
+            f = SRC / name
+            text = f.read_text()
+            for old, new in edits:
+                if old not in text:
+                    raise Failure(f"{name} no longer contains {old}")
+                text = text.replace(old, new)
+            f.write_text(text)
+        flutter = flutter_for_release(logf)
+        env = {**os.environ, "JAVA_HOME": jh, "ANDROID_HOME": str(sdk), "ANDROID_SDK_ROOT": str(sdk),
+               # Flutter's saved android-sdk/jdk-dir settings win over the environment.
+               "XDG_CONFIG_HOME": str(WORK / "flutter-config"),
+               "PATH": f"{flutter}/bin:{jh}/bin:{os.environ['PATH']}"}
+        key_file.touch(mode=0o600)
+        key_file.write_text(signing_properties(jh))
+        out = SRC / "build/app/outputs/flutter-apk"
+        shutil.rmtree(out, ignore_errors=True)
+        run(["flutter", "pub", "get", "--enforce-lockfile", "--no-example"], cwd=SRC, env=env, logfile=logf)
+        commit = run(["git", "rev-parse", "HEAD"], cwd=SRC).stdout.strip()
+        run(["flutter", "build", "apk", "--release", "--split-per-abi",
+             f"--dart-define=GIT_COMMIT={commit}", "--dart-define=ENABLE_DONATIONS=true"],
+            cwd=SRC, env=env, logfile=logf)
+        dist = WORK / "dist"
+        dist.mkdir(parents=True, exist_ok=True)
+        for abi in ("arm64-v8a", "armeabi-v7a"):
+            apk = out / f"app-{abi}-release.apk"
+            if not apk.exists():
+                raise Failure(f"{apk.name} was not built")
+            dest = dist / f"plezy-personal-{version}-{abi}.apk"
+            shutil.copy2(apk, dest)
+            log(f"wrote {dest} ({dest.stat().st_size // (1024 * 1024)} MB)")
+    except Failure as e:
+        log(f"FAILED: {e}")
+        return 1
+    finally:
+        key_file.unlink(missing_ok=True)
+        run(["git", "reset", "--hard"], cwd=SRC, check=False)
+    return 0
+
+
 def cmd_digest(_args) -> int:
     print(patches_digest())
     return 0
@@ -441,10 +532,12 @@ def main() -> int:
     b.add_argument("--version", help="release tag to build (default: latest)")
     b.add_argument("--out", required=True, help="folder to write the finished app to")
     b.add_argument("--print-log", action="store_true", help="print the build log on failure")
+    a = sub.add_parser("apk")
+    a.add_argument("--version", help="release tag to build (default: latest)")
     sub.add_parser("digest")
     args = ap.parse_args()
     return {"status": cmd_status, "update": cmd_update, "rollback": cmd_rollback, "package": cmd_package,
-            "build": cmd_build, "digest": cmd_digest}[args.cmd](args)
+            "build": cmd_build, "apk": cmd_apk, "digest": cmd_digest}[args.cmd](args)
 
 
 if __name__ == "__main__":
