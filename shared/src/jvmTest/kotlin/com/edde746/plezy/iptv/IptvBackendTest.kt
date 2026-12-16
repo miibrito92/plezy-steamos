@@ -104,7 +104,33 @@ class IptvBackendTest {
         assertEquals("http://provider/live/u/p/12.ts", second.streamUrlAt())
         val third = second.recover(directStream = true, directStreamAudio = true)!!
         assertEquals("http://provider/live/u/p/11.ts", third.streamUrlAt())
+        assertEquals(third, third.recover(directStream = true, directStreamAudio = true), "every copy tried")
         assertNull(b.liveTv.startPlayback("nope"))
+    }
+
+    @Test
+    fun aChannelsCopiesAreVersionsAndThePickedOneIsKept() = runTest {
+        val b = backend()
+        val key = b.liveTv.fetchChannels("Desporto").single().key
+        val first = b.liveTv.startPlayback(key)!!
+        assertEquals(listOf("FHD", "HD", "SD"), first.variants)
+        assertEquals(0, first.variantIndex)
+        val hd = first.withVariant(1)!!
+        assertEquals("http://provider/live/u/p/12.ts", hd.streamUrlAt())
+        assertEquals(1, hd.variantIndex)
+        // The next tune, and the next app start (a backend over the same files), start on it.
+        assertEquals(1, b.liveTv.startPlayback(key)!!.variantIndex)
+        val again = backend()
+        val tuned = again.liveTv.startPlayback(key)!!
+        assertEquals("http://provider/live/u/p/12.ts", tuned.streamUrlAt())
+        // A failing HD goes round the others, then gives up on none.
+        val sd = tuned.recover(true, true)!!
+        assertEquals("http://provider/live/u/p/11.ts", sd.streamUrlAt())
+        val fhd = sd.recover(true, true)!!
+        assertEquals("http://provider/live/u/p/10.ts", fhd.streamUrlAt())
+        assertEquals(fhd, fhd.recover(true, true), "every copy tried: the same session again")
+        // One stream: nothing to choose.
+        assertEquals(emptyList(), again.liveTv.startPlayback(again.liveTv.fetchChannels("Generalistas").single().key)!!.variants)
     }
 
     @Test

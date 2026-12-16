@@ -169,6 +169,16 @@ interface LiveTvPlaybackSession {
      * session. Null on failure.
      */
     suspend fun recover(directStream: Boolean, directStreamAudio: Boolean): LiveTvPlaybackSession?
+
+    /**
+     * steamos fork: the streams the channel plays from (an IPTV channel's quality copies: "FHD", "HD", "SD"), best
+     * first; [variantIndex] the one this session plays. Fewer than two: nothing to choose.
+     */
+    val variants: List<String> get() = emptyList()
+    val variantIndex: Int get() = 0
+
+    /** steamos fork: a session on stream [index] of [variants], kept as the channel's choice; null when it has none. */
+    suspend fun withVariant(index: Int): LiveTvPlaybackSession? = null
 }
 
 enum class LiveTvBackgroundPolicy {

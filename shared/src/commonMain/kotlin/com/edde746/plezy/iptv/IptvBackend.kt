@@ -60,6 +60,8 @@ data class IptvChannel(
     val logo: String?,
     val tvgId: String?,
     val urls: List<String>,
+    /** Each stream's quality ("FHD", "HD", "SD"), as [urls]: what the player's versions sheet lists. */
+    val labels: List<String> = urls.map { "" },
 )
 
 /** A loaded playlist: channels in order and the groups they fall in. */
@@ -170,6 +172,7 @@ class IptvBackend internal constructor(
                 while (!usedKeys.add("${key}_$n")) n++
                 key = "${key}_$n"
             }
+            val streams = best.distinctBy { it.second.url }
             IptvChannel(
                 key = key,
                 name = name,
@@ -177,7 +180,8 @@ class IptvBackend internal constructor(
                 number = variants.firstNotNullOfOrNull { it.second.number },
                 logo = best.firstNotNullOfOrNull { it.second.logo },
                 tvgId = best.firstNotNullOfOrNull { it.second.tvgId },
-                urls = best.map { it.second.url }.distinct(),
+                urls = streams.map { it.second.url },
+                labels = streams.map { variantLabel(it) },
             )
         }
         return IptvLineup(channels, groups.toList(), guideUrl)
@@ -310,7 +314,9 @@ class IptvBackend internal constructor(
             val channel = lineup().byKey[channelKey] ?: return null
             if (channel.urls.isEmpty()) return null
             Log.i(TAG) { "Tuning ${channel.name} (${channel.urls.size} stream(s)): ${redactIptvUrl(channel.urls.first())}" }
-            return IptvPlaybackSession(channel, 0)
+            // The stream picked for this channel last time, else the best.
+            val preferred = preferredVariant(channel.key)?.let { label -> channel.labels.indexOf(label) }?.takeIf { it >= 0 } ?: 0
+            return IptvPlaybackSession(channel, preferred, preferred)
         }
 
         override suspend fun buildFavoriteChannelSource(lineup: String?): String = "iptv://${config.id}/${slug(lineup ?: "all")}"
@@ -344,8 +350,15 @@ class IptvBackend internal constructor(
         favoriteStoreKey = "iptv:${config.id}",
     )
 
-    /** A tuned channel: its [index]th stream; a failure moves to the next variant. */
-    private inner class IptvPlaybackSession(private val channel: IptvChannel, private val index: Int) : LiveTvPlaybackSession {
+    /**
+     * A tuned channel: its [index]th stream. A failure moves on to the next of its streams, round from [first] (the one
+     * the tune started on) until every one was tried; [withVariant] picks one, kept as the channel's choice.
+     */
+    private inner class IptvPlaybackSession(
+        private val channel: IptvChannel,
+        private val index: Int,
+        private val first: Int = index,
+    ) : LiveTvPlaybackSession {
         override val program: LiveProgramInfo get() = LiveProgramInfo.NONE
 
         // One connection is all some providers allow: nothing is kept tuned in the background.
@@ -353,6 +366,9 @@ class IptvBackend internal constructor(
         override val captureBuffer: CaptureBuffer? get() = null
         override val subtitleTracks: List<MediaSubtitleTrack> get() = emptyList()
         override val canTimeShift: Boolean get() = false
+
+        override val variants: List<String> get() = if (channel.urls.size < 2) emptyList() else channel.labels.mapIndexed { i, label -> label.ifEmpty { "${i + 1}" } }
+        override val variantIndex: Int get() = index
 
         override suspend fun streamUrlAt(offsetSeconds: Long?, subtitleTrack: MediaSubtitleTrack?): String? =
             if (offsetSeconds != null || subtitleTrack != null) null else channel.urls[index]
@@ -362,11 +378,46 @@ class IptvBackend internal constructor(
         override suspend fun discard() = Unit
 
         override suspend fun recover(directStream: Boolean, directStreamAudio: Boolean): LiveTvPlaybackSession {
-            val next = (index + 1).takeIf { it < channel.urls.size } ?: return this
+            val next = (index + 1) % channel.urls.size
+            if (next == first) return this
             Log.i(TAG) { "${channel.name}: stream ${index + 1} failed, trying ${next + 1} of ${channel.urls.size}" }
-            return IptvPlaybackSession(channel, next)
+            return IptvPlaybackSession(channel, next, first)
+        }
+
+        override suspend fun withVariant(index: Int): LiveTvPlaybackSession? {
+            if (index !in channel.urls.indices) return null
+            setPreferredVariant(channel.key, channel.labels[index].takeIf { it.isNotEmpty() && channel.labels.count { l -> l == it } == 1 })
+            Log.i(TAG) { "${channel.name}: stream ${index + 1} of ${channel.urls.size} (${channel.labels[index]}) picked" }
+            return IptvPlaybackSession(channel, index)
         }
     }
+
+    // The stream picked per channel, by its quality label: iptv/variants-{id}.json.
+
+    private val variantsFile: Path get() = Path(cacheDirectory.parent ?: cacheDirectory, "variants-${config.id}.json")
+    private var variantChoices: MutableMap<String, String>? = null
+
+    private fun choices(): MutableMap<String, String> = variantChoices ?: runCatching {
+        val text = SystemFileSystem.source(variantsFile).buffered().use { it.readString() }
+        (Json.parseToJsonElement(text) as kotlinx.serialization.json.JsonObject)
+            .mapValues { (it.value as kotlinx.serialization.json.JsonPrimitive).content }.toMutableMap()
+    }.getOrElse { mutableMapOf() }.also { variantChoices = it }
+
+    internal fun preferredVariant(channelKey: String): String? = choices()[channelKey]
+
+    /** Keeps [label] as [channelKey]'s stream ([label] null: the best again). */
+    internal fun setPreferredVariant(channelKey: String, label: String?) {
+        val map = choices()
+        if (label == null) map.remove(channelKey) else map[channelKey] = label
+        runCatching {
+            variantsFile.parent?.let { SystemFileSystem.createDirectories(it) }
+            val json = kotlinx.serialization.json.JsonObject(map.mapValues { kotlinx.serialization.json.JsonPrimitive(it.value) })
+            SystemFileSystem.sink(variantsFile).buffered().use { it.write(json.toString().encodeToByteArray()) }
+        }.onFailure { Log.w(TAG, it) { "Couldn't keep the stream picked for $channelKey" } }
+    }
+
+    /** A stream's quality as the versions sheet names it: its name's marker, else "SD" beside marked ones. */
+    private fun variantLabel(variant: Pair<Int, IptvEntry>): String = qualityOf(variant.second.name).label.ifEmpty { "SD" }
 
     companion object {
         private const val TAG = "Iptv"

@@ -383,15 +383,23 @@ fun redactIptvUrl(url: String): String = url
 // Channel names.
 
 private val superscripts = mapOf('ᶠ' to "F", 'ᴴ' to "H", 'ᴰ' to "D", 'ᵁ' to "U", 'ˢ' to "S", '⁴' to "4", 'ᴷ' to "K")
-private val qualitySuffix = Regex("""\s+(UHD|4K|FHD|HD|SD)$""", RegexOption.IGNORE_CASE)
-private val qualityRank = mapOf("UHD" to 4, "4K" to 4, "FHD" to 3, "HD" to 2, "SD" to 1)
+private val qualitySuffix = Regex("""\s+(UHD|4K|FHD|HD|HEVC|RAW|SD)$""", RegexOption.IGNORE_CASE)
+
+// HEVC and RAW copies rank with HD (as tvprep ranks them).
+private val qualityRank = mapOf("UHD" to 4, "4K" to 4, "FHD" to 3, "HD" to 2, "HEVC" to 2, "RAW" to 2, "SD" to 1)
 private val spaces = Regex("""\s+""")
 
 /** `'SPORT TV 1 ᶠᴴᴰ'` → `('SPORT TV 1', 3)`. Unmarked names rank as SD (1). */
-fun splitQuality(name: String): Pair<String, Int> {
+fun splitQuality(name: String): Pair<String, Int> = qualityOf(name).let { it.base to it.rank }
+
+/** A channel name's quality marker: [base] the name without it, [rank] its rank, [label] it ("FHD"; "" unmarked). */
+data class NameQuality(val base: String, val rank: Int, val label: String)
+
+fun qualityOf(name: String): NameQuality {
     val s = buildString { name.forEach { c -> append(superscripts[c] ?: c.toString()) } }.replace(spaces, " ").trim()
-    val m = qualitySuffix.find(s) ?: return s to 1
-    return s.substring(0, m.range.first).trim() to (qualityRank[m.groupValues[1].uppercase()] ?: 1)
+    val m = qualitySuffix.find(s) ?: return NameQuality(s, 1, "")
+    val label = m.groupValues[1].uppercase()
+    return NameQuality(s.substring(0, m.range.first).trim(), qualityRank[label] ?: 1, label)
 }
 
 /** A provider's section divider such as `'▶️ INFORMACAO ◀️'` (a dummy stream): decoration at both ends, no guide id. */
