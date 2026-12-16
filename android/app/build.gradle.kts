@@ -36,8 +36,16 @@ plugins {
 // keyPassword) names the upload keystore. The release workflow writes both files from its
 // ANDROID_* secrets (.github/workflows/build.yml); git ignores them. Without key.properties, release builds are
 // debug-signed, so the minified build still installs for device tests.
-val uploadKeystore = providers.fileContents(layout.projectDirectory.file("key.properties")).asText.orNull
+// steamos fork: -Pplezy.signing=<file> names the properties outside the repository instead (the personal key).
+val uploadKeystore = (
+    providers.gradleProperty("plezy.signing").orNull?.let { path -> file(path).takeIf { it.isFile }?.readText() }
+        ?: providers.fileContents(layout.projectDirectory.file("key.properties")).asText.orNull
+    )
     ?.let { text -> Properties().apply { load(text.reader()) } }
+
+// steamos fork: -Pplezy.personal=true builds the personal app: its own package (com.edde746.plezy.personal), so it
+// installs beside the official one.
+val personal = providers.gradleProperty("plezy.personal").map(String::toBoolean).getOrElse(false)
 
 // Version codes, one scheme per channel, from CURRENT_PROJECT_VERSION (N, version.xcconfig, through
 // settings.gradle.kts), so the channels' codes never collide and a newer build always outranks an older one, the
@@ -62,7 +70,7 @@ android {
     // against its stub; at runtime only Automotive images have it (the manifest's uses-library is optional).
     useLibrary("android.car")
     defaultConfig {
-        applicationId = "com.edde746.plezy"
+        applicationId = if (personal) "com.edde746.plezy.personal" else "com.edde746.plezy"
         // Fire OS 6 (Android 7.1).
         minSdk = 25
         targetSdk = 36
