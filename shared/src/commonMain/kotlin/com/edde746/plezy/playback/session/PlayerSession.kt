@@ -267,6 +267,23 @@ data class QueueEntry(
  * @param connectionLost the video waits for data from its server, and that server didn't answer when asked as the wait
  *   began: the stream keeps reconnecting meanwhile. False again once the stream plays.
  */
+/**
+ * steamos fork: a live channel as its banner shows it: [key] tells one channel from the next, [logoUrl] is ready to
+ * draw, [group] its guide group (an IPTV group, a DVR's lineup), [now] and [next] its airings when the guide has them.
+ */
+data class LiveChannelInfo(
+    val key: String,
+    val name: String,
+    val number: String? = null,
+    val logoUrl: String? = null,
+    val group: String? = null,
+    val now: LiveAiring? = null,
+    val next: LiveAiring? = null,
+)
+
+/** An airing on the banner: times in epoch seconds. */
+data class LiveAiring(val title: String, val beginsAt: Long? = null, val endsAt: Long? = null)
+
 data class SessionInfo(
     val title: String,
     val subtitle: String? = null,
@@ -285,6 +302,8 @@ data class SessionInfo(
     val moreSubtitles: List<ExternalSubtitle> = emptyList(),
     val live: Boolean = false,
     val liveWindow: LiveWindow? = null,
+    /** steamos fork: the live channel playing, for the channel banner; null off live. */
+    val liveChannel: LiveChannelInfo? = null,
     val local: Boolean = false,
     val versions: List<VersionOption> = emptyList(),
     val versionIndex: Int = 0,

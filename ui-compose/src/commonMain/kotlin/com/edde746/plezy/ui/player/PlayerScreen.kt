@@ -620,6 +620,19 @@ private fun BoxScope.PlayerOverlays(
             state.osd?.let { OsdMessage(it, state.osdIcon?.vector, state.hdrPicture) }
         }
     }
+    // steamos fork: a live channel's banner as it opens or a zap lands, at the bottom while the controls are down.
+    val lastBanner = remember { arrayOfNulls<com.edde746.plezy.presentation.player.ChannelBannerUi>(1) }
+    state.channelBanner?.let { lastBanner[0] = it }
+    lastBanner[0]?.let { banner ->
+        AnimatedVisibility(
+            state.channelBanner != null,
+            Modifier.align(Alignment.BottomCenter).padding(horizontal = 48.dp, vertical = 40.dp),
+            enter = fadeIn(tween(160)),
+            exit = fadeOut(tween(240)),
+        ) {
+            ChannelBanner(banner, state.hdrPicture)
+        }
+    }
     SeekMessage(state.skipBadge, state.hdrPicture, metrics.edge)
     PlayPauseMessage(state.transportFlash, state.hdrPicture, Modifier.align(Alignment.Center))
 

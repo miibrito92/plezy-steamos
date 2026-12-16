@@ -135,6 +135,8 @@ data class PlayerUiState(
     val stillWatching: StillWatchingState?,
     val error: ErrorState?,
     val osd: String?,
+    /** steamos fork: the live channel's banner while it shows (logo, number, name, now and next). */
+    val channelBanner: ChannelBannerUi? = null,
     val level: LevelIndicator? = null,
     val heldSpeed: String? = null,
     val lockLabel: String? = null,
@@ -858,3 +860,20 @@ data class ErrorButton(val action: ErrorAction, val label: String, val command: 
 
 /** What an [ErrorButton] does; the views' identifiers (`player.error.<action>`) go by it. */
 enum class ErrorAction { RETRY, CLOSE, TRANSCODE }
+
+/**
+ * steamos fork: the channel banner a live channel shows as it opens or a zap lands on it: its [number], [name], guide
+ * [group] and [logoUrl]; the airing on [now] between [nowTimes] ("17:30 – 18:45") and how far into it ([progress],
+ * 0..1); the [next] airing from [nextTime]. The airings are null where the guide has none.
+ */
+data class ChannelBannerUi(
+    val name: String,
+    val number: String? = null,
+    val group: String? = null,
+    val logoUrl: String? = null,
+    val now: String? = null,
+    val nowTimes: String? = null,
+    val progress: Float? = null,
+    val next: String? = null,
+    val nextTime: String? = null,
+)
