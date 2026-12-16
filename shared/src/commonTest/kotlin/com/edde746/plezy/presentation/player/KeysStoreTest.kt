@@ -245,11 +245,11 @@ class KeysStoreTest {
         dispatch(PlayerCommand.HideControls)
         assertTrue(remote(InputKey.DOWN))
         assertEquals(2, session.nextEpisodes, "Down zaps to the next channel")
-        assertTrue(state.controlsVisible, "the controls come up to name the channel")
-        dispatch(PlayerCommand.HideControls)
+        assertFalse(state.controlsVisible, "the controls stay down for the next zap")
         assertTrue(remote(InputKey.UP))
         assertEquals(2, session.previousEpisodes, "Up zaps to the channel before")
         // With the controls up, the arrows move focus and never retune.
+        assertTrue(remote(InputKey.SELECT))
         assertTrue(state.controlsVisible)
         remote(InputKey.DOWN)
         remote(InputKey.UP)
