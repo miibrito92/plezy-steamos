@@ -1,0 +1,9 @@
+[Unit]
+Description=Update the steamos fork of Plezy 3 from upstream (plezy3)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/Projects/plezy-steamos-3/steamos/plezy3 update
+Nice=10
+IOSchedulingClass=idle

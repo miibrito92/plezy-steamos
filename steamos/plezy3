@@ -252,7 +252,7 @@ def write_app_pins(engine_version: str, key: str, asset: str, sha: str) -> None:
     lock = APP / "mpv-build.lock.json"
     d = json.loads(lock.read_text())
     linux = d["artifacts"]["linux"]
-    entry = linux["libmpv"]["x86_64"] if "libmpv" in linux else linux["x86_64"]
+    entry = linux["assets"]["x86_64"]
     entry["asset"] = asset
     entry["checksum"] = sha
     entry["assetBase"] = f"https://github.com/miibrito92/mpv-build-steamos/releases/download/libmpv-linux-{key}"
@@ -267,12 +267,6 @@ def write_app_pins(engine_version: str, key: str, asset: str, sha: str) -> None:
         if s2 == s:
             raise Failure("couldn't add Maven local to settings.gradle.kts: upstream changed its repositories")
         settings.write_text(s2)
-
-
-def lock_linux_entry() -> dict:
-    d = json.loads((APP / "mpv-build.lock.json").read_text())
-    linux = d["artifacts"]["linux"]
-    return linux["libmpv"]["x86_64"] if "libmpv" in linux else linux["x86_64"]
 
 
 # Build, test, install.
@@ -394,7 +388,9 @@ def do_update(force: bool, follow_upstream: bool) -> int:
             "base": target, "app_commit": app_commit, "engine": engine_version,
             "engine_commit": git(ENGINE, "rev-parse", "HEAD"), "libmpv_key": key,
         })
-    except Failure as e:
+    except (Failure, Exception) as e:
+        if not isinstance(e, Failure):
+            e = Failure(f"{type(e).__name__}: {e}")
         log(f"FAILED: {e}")
         # Back to the branches as they were; the side branches stay for a look.
         git(APP, "checkout", "-q", "-f", APP_BRANCH, check=False)
