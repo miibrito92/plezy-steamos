@@ -128,6 +128,7 @@ fun SettingsScreen(app: AppSession, route: Route, modifier: Modifier = Modifier)
             when (page) {
                 SettingsPageId.HUB, SettingsPageId.GENERAL, SettingsPageId.APPEARANCE, SettingsPageId.VIDEO_PLAYBACK,
                 SettingsPageId.SUBTITLE_STYLING, SettingsPageId.SUBTITLE_FONT, SettingsPageId.ABOUT, SettingsPageId.ACCOUNT_PREFERENCES,
+                SettingsPageId.IPTV, SettingsPageId.IPTV_SOURCE,
                 -> RowsPage(app, route, page, arg)
                 SettingsPageId.THEME -> ThemePickerScreen(app, route)
                 SettingsPageId.CUSTOM_THEME -> CustomThemeEditorScreen(app, route)
@@ -256,6 +257,7 @@ private fun preparedPages(app: AppSession): PreparedPages =
 private val RowPages = setOf(
     SettingsPageId.GENERAL, SettingsPageId.APPEARANCE, SettingsPageId.VIDEO_PLAYBACK, SettingsPageId.SUBTITLE_STYLING,
     SettingsPageId.SUBTITLE_FONT, SettingsPageId.ABOUT, SettingsPageId.ACCOUNT_PREFERENCES,
+    SettingsPageId.IPTV, SettingsPageId.IPTV_SOURCE,
 )
 
 /** The longest a section waits to load before it shows anyway (its loading state: a real wait, an account's preferences). */

@@ -1920,6 +1920,11 @@ class AppSession(
 
     /** What the settings pages read of this session: the libraries, the profiles and their accounts. */
     private inner class SessionSettings : SettingsSession {
+        // steamos fork: Settings → IPTV.
+        override val iptv: com.edde746.plezy.iptv.IptvRegistry get() = servers.iptv
+
+        override suspend fun refreshLiveTv() = servers.store.checkLiveTvAvailability()
+
         override val perks: StateFlow<ThemePerks> = supporter.unlocked
             .map { ThemePerks(available = supporter.available, unlocked = it) }
             .stateIn(scope, SharingStarted.Eagerly, ThemePerks(available = supporter.available, unlocked = supporter.unlocked.value))

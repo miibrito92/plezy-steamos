@@ -45,6 +45,12 @@ enum class SettingsPageId(val rows: Boolean) {
 
     /** Account preferences: the account list or one account's body; `arg` the account key for the detail. */
     ACCOUNT_PREFERENCES(true),
+
+    /** steamos fork: the IPTV sources ([IptvPage]). */
+    IPTV(true),
+
+    /** steamos fork: one IPTV source ([IptvSourcePage]); `arg` its id. */
+    IPTV_SOURCE(true),
 }
 
 /** One row page as the UIs draw it: [title] in the pinned bar, then [groups]. [loading] shows a spinner instead. */
