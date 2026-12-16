@@ -188,6 +188,8 @@ internal fun runApp(cli: Cli, test: TestLaunch?) {
     // (black: Compose asks for a transparent one) only while background erasing is on; Skiko turns it off unless told
     // otherwise, which left the look and feel's light grey or the video host's last pixels there.
     if (isWindows) System.setProperty("skiko.rendering.noerasebackground", "false")
+    // steamos fork: Compose at the output's rate in gamescope, not Xwayland's 60.
+    com.edde746.plezy.desktop.linux.Gamescope.configureRendering()
     // The window is made on the UI thread while this thread gets the system's settings, which its title and splash are
     // in; then it shows with the splash while this thread starts the shared core (the database) and builds DesktopApp
     // over it, whose root prepares the app meanwhile. The UI thread fills the window once it shows.
@@ -410,7 +412,10 @@ private fun JFrame.setContent(onFirstFrame: (() -> Unit)? = null, content: @Comp
     }
     when (this) {
         is WaylandWindow -> setContent(root)
-        is ComposeWindow -> setContent { root() }
+        is ComposeWindow -> {
+            setContent { root() }
+            com.edde746.plezy.desktop.linux.Gamescope.paceFrames(this)
+        }
         else -> error("not the app's window: ${javaClass.name}")
     }
 }
