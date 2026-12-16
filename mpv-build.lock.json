@@ -46,12 +46,12 @@
         },
         "x86_64": {
           "asset": "libmpv-linux-482883b2f7a2-x86_64.tar.zst",
-          "assetBase": "https://github.com/miibrito92/mpv-build-steamos/releases/download/libmpv-linux-c8b973c4fb78",
+          "assetBase": "https://github.com/miibrito92/mpv-build-steamos/releases/download/libmpv-linux-482883b2f7a2",
           "checksum": "09c75e62aabda80eeaba398c9876ff0931b0e56ad5705ce0129c7d54d9f5ac93"
         }
       },
       "commit": "0d2ea973d41f26144e223336e67773b17057078a",
-      "key": "c8b973c4fb78",
+      "key": "482883b2f7a2",
       "symbols": {
         "aarch64": {
           "asset": "libmpv-linux-3945c176f80d-aarch64-symbols.zip",
