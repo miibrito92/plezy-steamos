@@ -231,7 +231,7 @@ class KeysStoreTest {
     }
 
     @Test
-    fun channelKeysZapLiveChannelsAndUpAndDownOnlyShowTheControls() = playerTest(InputProfile.TV) {
+    fun channelKeysZapLiveChannelsAndUpAndDownZapWithTheControlsDown() = playerTest(InputProfile.TV) {
         sessionInfo { it.copy(live = true, nextEpisode = NextEpisode("Plezy Two", null), hasPreviousEpisode = true) }
         playing()
         advance(10.seconds)
@@ -241,14 +241,20 @@ class KeysStoreTest {
         assertTrue(state.controlsVisible, "the controls come up to name the channel")
         assertTrue(remote(InputKey.CHANNEL_DOWN))
         assertEquals(1, session.previousEpisodes)
+        // steamos fork: with the controls down, Down zaps to the next channel and Up to the one before, as on a TV.
         dispatch(PlayerCommand.HideControls)
         assertTrue(remote(InputKey.DOWN))
-        assertTrue(state.controlsVisible, "Down shows the controls")
+        assertEquals(2, session.nextEpisodes, "Down zaps to the next channel")
+        assertTrue(state.controlsVisible, "the controls come up to name the channel")
         dispatch(PlayerCommand.HideControls)
         assertTrue(remote(InputKey.UP))
-        assertTrue(state.controlsVisible, "Up shows the controls")
-        assertEquals(1, session.nextEpisodes, "Up never changes the channel")
-        assertEquals(1, session.previousEpisodes, "Down never changes the channel")
+        assertEquals(2, session.previousEpisodes, "Up zaps to the channel before")
+        // With the controls up, the arrows move focus and never retune.
+        assertTrue(state.controlsVisible)
+        remote(InputKey.DOWN)
+        remote(InputKey.UP)
+        assertEquals(2, session.nextEpisodes)
+        assertEquals(2, session.previousEpisodes)
     }
 
     @Test
