@@ -29,6 +29,16 @@ data class LiveTvServerEntry(
     val dvrs: List<LiveTvDvr> = emptyList(),
 )
 
+/**
+ * steamos fork: Live TV sources that aren't servers of the manager (IPTV): their entries join the servers' Live TV and
+ * [client] resolves their ids. The profile's server visibility filter doesn't apply to them.
+ */
+interface ExtraLiveTvSources {
+    fun client(serverId: ServerId): MediaBackend?
+
+    suspend fun entries(): List<LiveTvServerEntry>
+}
+
 /** A server and the name banners show for it (the server id when it has none). */
 data class NamedServer(val serverId: ServerId, val displayName: String)
 
@@ -86,6 +96,7 @@ class MultiServerStore(
     private val manager: MultiServerManager,
     private val liveTvAvailability: suspend (MediaBackend) -> List<LiveTvServerEntry> = ::liveTvServerEntries,
     scope: CoroutineScope,
+    private val extraLiveTv: ExtraLiveTvSources? = null,
 ) {
     private val storeScope = scope.childScope()
 
@@ -115,6 +126,8 @@ class MultiServerStore(
         storeScope.launch(start = CoroutineStart.UNDISPATCHED) {
             manager.statusUpdates.collect { onStatus() }
         }
+        // steamos fork: IPTV doesn't wait for a server to come online.
+        if (extraLiveTv != null) storeScope.launch { checkLiveTvAvailability() }
     }
 
     /** The state computed from the manager now, ahead of [state]'s next update. */
@@ -140,7 +153,9 @@ class MultiServerStore(
         )
     }
 
-    fun client(serverId: ServerId): MediaBackend? = manager.client(serverId)
+    fun client(serverId: ServerId): MediaBackend? = manager.client(serverId) ?: extraLiveTv?.client(serverId)
+
+    private fun isLiveTvVisible(serverId: ServerId): Boolean = manager.isServerVisible(serverId) || extraLiveTv?.client(serverId) != null
 
     /** Replaces the visibility filter (null: all visible). Live TV outside it goes at once; a re-check follows. */
     fun setVisibleServerIds(ids: Set<ServerId>?) {
@@ -193,8 +208,17 @@ class MultiServerStore(
                 }
             }
         }
+        extraLiveTv?.let { extra ->
+            try {
+                found += extra.entries()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, e) { "Extra Live TV sources failed" }
+            }
+        }
         if (disposed || generation != liveTvGeneration) return
-        liveTvServers = found.filter { manager.isServerVisible(it.serverId) }
+        liveTvServers = found.filter { isLiveTvVisible(it.serverId) }
         liveTvProbes = probes
         liveTvCheckedIds = asked.toSet()
         publish()
@@ -236,7 +260,7 @@ class MultiServerStore(
 
     private fun pruneLiveTvForVisibility() {
         if (manager.visibleServerIds == null) return
-        liveTvServers = liveTvServers.filter { manager.isServerVisible(it.serverId) }
+        liveTvServers = liveTvServers.filter { isLiveTvVisible(it.serverId) }
     }
 
     private fun refreshLiveTvSoon() {

@@ -160,6 +160,9 @@ class AppServers internal constructor(
     /** The servers as the active profile sees them: online, refused, with Live TV. */
     val store: MultiServerStore
 
+    /** steamos fork: the IPTV sources. */
+    val iptv: com.edde746.plezy.iptv.IptvRegistry
+
     val offlineMode: OfflineModeStore
 
     /** Libraries, Continue Watching, hubs and search across the online servers. */
@@ -230,7 +233,9 @@ class AppServers internal constructor(
             },
             timeSource = graph.timeSource,
         )
-        store = MultiServerStore(manager = manager, scope = scope)
+        // steamos fork: IPTV sources beside the servers' Live TV.
+        iptv = com.edde746.plezy.iptv.IptvRegistry(graph.filesDirectory, graph.secrets, graph.http, data.liveTvFavorites)
+        store = MultiServerStore(manager = manager, scope = scope, extraLiveTv = iptv)
         profiles = ProfileServices(
             data = data,
             connections = connections,
