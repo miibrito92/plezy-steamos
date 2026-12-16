@@ -18,11 +18,14 @@ import com.edde746.plezy.livetv.LiveTvStartPosition
 import com.edde746.plezy.livetv.liveTvChannelItem
 import com.edde746.plezy.livetv.liveTvProgramMatchesChannel
 import com.edde746.plezy.livetv.liveTvServerFor
+import com.edde746.plezy.livetv.scopeKey
 import com.edde746.plezy.log.Log
 import com.edde746.plezy.model.MediaFileInfo
 import com.edde746.plezy.model.MediaSubtitleTrack
 import com.edde746.plezy.model.ServerId
 import com.edde746.plezy.playback.PlaybackFailure
+import com.edde746.plezy.playback.session.LiveAiring
+import com.edde746.plezy.playback.session.LiveChannelInfo
 import com.edde746.plezy.playback.session.LiveWindow
 import com.edde746.plezy.playback.session.NextEpisode
 import com.edde746.plezy.playback.session.PlayerSession
@@ -671,6 +674,13 @@ class LivePlayerSession(
                 artworkUrl = artwork,
                 nextEpisode = next?.let { channel -> NextEpisode(channel.displayName, autoplay = false) },
                 hasPreviousEpisode = channelIndex > 0,
+                liveChannel = LiveChannelInfo(
+                    key = channel.scopeKey,
+                    name = channel.displayName,
+                    number = channel.number,
+                    logoUrl = artwork,
+                    group = channel.liveTvSourceTitle ?: channel.lineup,
+                ),
             )
         }
         followProgram()
@@ -684,6 +694,7 @@ class LivePlayerSession(
     private fun followProgram() {
         programJob?.cancel()
         airing = null
+        upNext = null
         publishTitle()
         val followed = channel
         programJob = scope.launch {
@@ -705,18 +716,36 @@ class LivePlayerSession(
         }
     }
 
-    /** The programme airing on [channel] at [now] (epoch seconds), from its server's guide; null without one. */
+    /**
+     * The programme airing on [channel] at [now] (epoch seconds), from its server's guide; null without one. The one
+     * after it goes to [upNext] (steamos fork: the channel banner's "next").
+     */
     private suspend fun airingOn(channel: LiveTvChannel, now: Long): LiveTvProgram? {
         val server = liveTvServerFor(servers(), channel) ?: return null
         val backend = client(server.serverId) ?: return null
-        return backend.liveTv.fetchSchedule(Instant.fromEpochSeconds(now), Instant.fromEpochSeconds(now + 60))
-            .firstOrNull { it.isAiringAt(now) && liveTvProgramMatchesChannel(it, channel) }
+        val programs = backend.liveTv.fetchSchedule(Instant.fromEpochSeconds(now), Instant.fromEpochSeconds(now + NEXT_LOOKAHEAD))
+            .filter { liveTvProgramMatchesChannel(it, channel) }
+            .sortedBy { it.beginsAt ?: Long.MAX_VALUE }
+        val airing = programs.firstOrNull { it.isAiringAt(now) }
+        val after = airing?.endsAt ?: now
+        upNext = programs.firstOrNull { it !== airing && (it.beginsAt ?: 0) >= after }
+        return airing
     }
+
+    /** steamos fork: the programme after [airing] on the channel, as last read; null while none is known. */
+    private var upNext: LiveTvProgram? = null
 
     /** The programme's title (a series' name for an episode) over the channel's name, else the channel's name alone. */
     private fun publishTitle() {
         val programme = airing?.let { it.grandparentTitle ?: it.title }?.takeIf { it.isNotBlank() }
-        mutableInfo.update { it.copy(title = programme ?: channel.displayName, subtitle = programme?.let { channel.displayName }) }
+        fun LiveTvProgram.banner() = LiveAiring(displayTitle, beginsAt, endsAt)
+        mutableInfo.update {
+            it.copy(
+                title = programme ?: channel.displayName,
+                subtitle = programme?.let { channel.displayName },
+                liveChannel = it.liveChannel?.copy(now = airing?.banner(), next = upNext?.banner()),
+            )
+        }
     }
 
     // Stream errors and the retry ladder
@@ -1032,6 +1061,9 @@ class LivePlayerSession(
 
         /** How soon the guide is read again after a read that found no airing or failed. */
         private val PROGRAM_RETRY = 5.minutes
+
+        /** steamos fork: how far ahead the guide is read for the programme after the one airing (12 h). */
+        private const val NEXT_LOOKAHEAD = 12 * 3600L
         private val STREAM_HEADERS = mapOf("Accept-Language" to "en")
     }
 }

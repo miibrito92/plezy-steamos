@@ -452,8 +452,13 @@ class PlayerStore(
     private var bufferingTold = false
     private var bufferingJob: Job? = null
 
-    /** steamos fork: the item change to come is a D-pad zap's, named by the OSD instead of the controls. */
+    /** steamos fork: the item change to come is a D-pad zap's, named by the channel banner instead of the controls. */
     private var quietZap = false
+
+    /** steamos fork: the channel banner on screen ([PlayerUiState.channelBanner]), the channel it last announced. */
+    private var banner: com.edde746.plezy.playback.session.LiveChannelInfo? = null
+    private var bannerKey: String? = null
+    private var bannerJob: Job? = null
 
     /** The middle play/pause flash ([PlayerUiState.transportFlash]) while it shows, and the flashes so far. */
     private var transportFlash: TransportFlash? = null
@@ -2440,6 +2445,53 @@ class PlayerStore(
         dismissSkipBadge()
     }
 
+    /**
+     * steamos fork: the channel banner (as the 2.26 fork's): a channel that opens or a zap lands on is announced for
+     * [CHANNEL_BANNER_TIME] once the controls are down; the controls coming up take it away. The banner on screen
+     * follows its channel's airings as they are read.
+     */
+    private fun announceChannel() {
+        val channel = info.liveChannel
+        if (channel == null) {
+            bannerJob?.cancel()
+            banner = null
+            bannerKey = null
+            return
+        }
+        if (channel.key == bannerKey) {
+            if (banner != null) banner = channel
+            return
+        }
+        bannerKey = channel.key
+        bannerJob?.cancel()
+        banner = null
+        bannerJob = scope.launch {
+            state.first { !it.controlsVisible }
+            update { banner = info.liveChannel }
+            withTimeoutOrNull(CHANNEL_BANNER_TIME) { state.first { it.controlsVisible } }
+            update { banner = null }
+        }
+    }
+
+    private fun channelBannerUi(channel: com.edde746.plezy.playback.session.LiveChannelInfo): ChannelBannerUi {
+        val now = clock.now().epochSeconds
+        fun time(epochSeconds: Long?) = epochSeconds?.let { com.edde746.plezy.format.clockTime(it, use24HourClock) }
+        val airing = channel.now
+        val begins = airing?.beginsAt
+        val ends = airing?.endsAt
+        return ChannelBannerUi(
+            name = channel.name,
+            number = channel.number,
+            group = channel.group,
+            logoUrl = channel.logoUrl,
+            now = airing?.title,
+            nowTimes = if (begins != null && ends != null) "${time(begins)} – ${time(ends)}" else null,
+            progress = if (begins != null && ends != null && ends > begins) ((now - begins).toFloat() / (ends - begins)).coerceIn(0f, 1f) else null,
+            next = channel.next?.title,
+            nextTime = time(channel.next?.beginsAt),
+        )
+    }
+
     private fun showOsd(text: String, icon: OsdIcon? = null) {
         osd = text
         osdIcon = icon
@@ -2943,13 +2995,14 @@ class PlayerStore(
         val another = previous != null && new.item != null && new.item.id != previous.id
         // steamos fork: a channel the D-pad zapped to is named by the OSD, the controls staying down for the next zap.
         if (another && !failed && quietZap && new.live) {
-            showOsd(new.item.title.orEmpty())
+            // The channel banner names it.
         } else if (failed || another) {
             chrome.show()
         }
         if (another || failed) quietZap = false
         info = new
         watchLiveUnasked()
+        announceChannel()
         if (nextFailed) offerNextAgain()
         // The timeline goes while live without a window, its focus with it: Left and Right move focus along the buttons
         // again.
@@ -3170,6 +3223,7 @@ class PlayerStore(
             error = info.failure?.let(PlayerStates::error),
             osd = osd,
             osdIcon = osdIcon,
+            channelBanner = banner.takeUnless { controlsVisible() }?.let(::channelBannerUi),
             // With the controls up their Play/Pause already shows the state: a pause brings them up.
             transportFlash = transportFlash.takeUnless { controlsVisible() },
             rotationLocked = rotationLocked.takeIf { config.profile == InputProfile.TOUCH },
@@ -3350,6 +3404,9 @@ class PlayerStore(
     }
 
     private companion object {
+        /** steamos fork: how long the channel banner stays (as in the 2.26 fork). */
+        val CHANNEL_BANNER_TIME = 7.seconds
+
         const val TAG = "PlayerStore"
 
         /** An imported shader's file ends so: mpv's user shaders are GLSL, shared as `.glsl` or `.hook` files. */
