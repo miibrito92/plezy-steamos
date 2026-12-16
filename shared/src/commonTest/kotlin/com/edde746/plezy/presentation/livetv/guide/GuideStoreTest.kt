@@ -639,6 +639,29 @@ class GuideStoreTest {
     }
 
     @Test
+    fun aChannelTunedFromTheFocusedGuideAsksForFocusWhenTheGuideShowsAgain() = runTest {
+        // steamos fork: the screen is rebuilt after the player; the focus goes back to the guide, on the tuned channel.
+        val h = GuideHarness.oneServer(this)
+        h.serverA.completeSlots(0, 12)
+        runCurrent()
+        h.store.refresh.setSelected(true)
+        h.store.setFocused(true)
+        h.press(InputKey.DOWN)
+        h.press(InputKey.SELECT)
+        val focus = h.state.focus
+        h.store.setFocused(false)
+        h.store.refresh.setShown(false)
+        val before = h.state.focusRequest
+        h.store.refresh.setShown(true)
+        assertEquals(before + 1, h.state.focusRequest)
+        assertEquals(focus, h.state.focus)
+        // Only once: another return doesn't take the focus.
+        h.store.refresh.setShown(false)
+        h.store.refresh.setShown(true)
+        assertEquals(before + 1, h.state.focusRequest)
+    }
+
+    @Test
     fun onTvSelectOnAnAiringOnNowTunesAndOnALaterOneOpensItsDetails() = runTest {
         val h = GuideHarness.oneServer(this, isTv = true)
         h.serverA.completeSlots(0, 12)

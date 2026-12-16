@@ -456,6 +456,9 @@ class PlayerStore(
     private var bufferingTold = false
     private var bufferingJob: Job? = null
 
+    /** steamos fork: the item change to come is a D-pad zap's, named by the OSD instead of the controls. */
+    private var quietZap = false
+
     /** The middle play/pause flash ([PlayerUiState.transportFlash]) while it shows, and the flashes so far. */
     private var transportFlash: TransportFlash? = null
     private var flashSerial = 0
@@ -967,7 +970,11 @@ class PlayerStore(
                     } else if (info.live) {
                         // steamos fork: live with the controls down, Up and Down zap like a TV remote (Down the next
                         // channel of the guide's list, Up the one before); a held key doesn't queue zaps.
-                        if (!event.repeat) zap(up = key == InputKey.DOWN)
+                        // The controls stay down, so the next press zaps again; the new channel's name shows as the OSD.
+                        if (!event.repeat) {
+                            quietZap = true
+                            execute(if (key == InputKey.DOWN) PlayerCommand.NextEpisode else PlayerCommand.PreviousEpisode)
+                        }
                     } else {
                         burst.flush()
                         update { chrome.show(focusPlayPause = true) }
@@ -2942,7 +2949,13 @@ class PlayerStore(
         // Previous, autoplay, a queue's entry): the controls name it for their usual time from its first frame.
         val previous = info.item
         val another = previous != null && new.item != null && new.item.id != previous.id
-        if (failed || another) chrome.show()
+        // steamos fork: a channel the D-pad zapped to is named by the OSD, the controls staying down for the next zap.
+        if (another && !failed && quietZap && new.live) {
+            showOsd(new.item.title.orEmpty())
+        } else if (failed || another) {
+            chrome.show()
+        }
+        if (another || failed) quietZap = false
         info = new
         if (nextFailed) offerNextAgain()
         // The timeline goes while live without a window, its focus with it: Left and Right move focus along the buttons
