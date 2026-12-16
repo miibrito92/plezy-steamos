@@ -332,7 +332,8 @@ class IptvBackend internal constructor(
         key = key,
         identifier = key,
         title = name,
-        thumb = logo,
+        // A local logo (tvprep's) is drawn from its file.
+        thumb = logo?.let { if (it.startsWith("/")) "file://$it" else it },
         number = number,
         lineup = group,
         serverId = serverId.value,

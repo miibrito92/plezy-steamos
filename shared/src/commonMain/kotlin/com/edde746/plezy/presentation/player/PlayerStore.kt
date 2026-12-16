@@ -967,6 +967,10 @@ class PlayerStore(
                 when {
                     !visible -> if (horizontal) {
                         hiddenSeek(forward = key == InputKey.RIGHT, repeat = event.repeat)
+                    } else if (info.live) {
+                        // steamos fork: live with the controls down, Up and Down zap like a TV remote (Down the next
+                        // channel of the guide's list, Up the one before); a held key doesn't queue zaps.
+                        if (!event.repeat) zap(up = key == InputKey.DOWN)
                     } else {
                         burst.flush()
                         update { chrome.show(focusPlayPause = true) }
