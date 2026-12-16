@@ -112,6 +112,8 @@ class IptvParsersTest {
         assertEquals("RTP 1" to 2, splitQuality("RTP 1 HD"))
         assertEquals("SIC" to 1, splitQuality("SIC"))
         assertEquals("CNN" to 4, splitQuality("CNN  4K"))
+        assertEquals(NameQuality("RTP 1", 2, "HEVC"), qualityOf("RTP 1 HEVC"))
+        assertEquals(NameQuality("SIC", 1, ""), qualityOf("SIC"))
     }
 
     @Test

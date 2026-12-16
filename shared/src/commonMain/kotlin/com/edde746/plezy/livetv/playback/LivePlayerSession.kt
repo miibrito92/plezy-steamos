@@ -28,6 +28,7 @@ import com.edde746.plezy.playback.session.LiveChannelInfo
 import com.edde746.plezy.playback.session.LiveWindow
 import com.edde746.plezy.playback.session.NextEpisode
 import com.edde746.plezy.playback.session.PlayerSession
+import com.edde746.plezy.playback.session.VersionOption
 import com.edde746.plezy.playback.session.SessionChoice
 import com.edde746.plezy.playback.session.SessionInfo
 import com.edde746.plezy.playback.session.SessionNotice
@@ -330,6 +331,7 @@ class LivePlayerSession(
         live.adoptSession(session)
         bufferReceivedAt = timeSource.markNow()
         publishSubtitles()
+        publishVariants(session)
         mutableInfo.update { it.copy(liveWindow = null) }
         if (streamOpen) publishWindow()
     }
@@ -618,6 +620,58 @@ class LivePlayerSession(
             } finally {
                 // Not switched (failed, or nothing to switch to) and no other zap since: back to the channel playing.
                 if (!committed && owns(lease, Transition.SWITCHING)) publishTitle()
+                finishReplacement(lease, replacement, committed)
+                if (committed) publishWindow()
+            }
+        }
+    }
+
+    /** steamos fork: the channel's streams (an IPTV channel's quality copies) as the player's versions sheet lists them. */
+    private fun publishVariants(session: LiveTvPlaybackSession) {
+        val variants = session.variants
+        mutableInfo.update {
+            it.copy(versions = if (variants.size < 2) emptyList() else variants.map { label -> VersionOption(label) }, versionIndex = session.variantIndex)
+        }
+    }
+
+    /**
+     * steamos fork: stream [index] of the channel's ([LiveTvPlaybackSession.variants]), opened at the live edge as a zap
+     * opens its channel, and kept as the channel's choice. Not while another switch runs.
+     */
+    override fun selectVersion(index: Int) {
+        if (closed) return
+        val current = live.session ?: return
+        if (index == current.variantIndex || index !in current.variants.indices) return
+        val lease = tryAcquire(Transition.SWITCHING) ?: return
+        liveSeek.cancel()
+        scope.launch {
+            val replacement = live.beginReplacement()
+            var committed = false
+            var session: LiveTvPlaybackSession? = null
+            try {
+                session = current.withVariant(index)
+                val url = session?.streamUrlAt()
+                if (session == null || url == null || !owns(lease, Transition.SWITCHING)) {
+                    session?.let { if (it !== current) discard(it) }
+                    return@launch
+                }
+                live.markStreamRestartedAtLiveEdge(session.captureBuffer)
+                openStream(url, session.captureBuffer?.let { live.streamStartEpoch.roundToLong() })
+                if (!owns(lease, Transition.SWITCHING)) {
+                    discard(session)
+                    return@launch
+                }
+                adopt(session, streamOpen = true)
+                live.fallbackLevel = 0
+                committed = true
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                session?.let { if (live.session !== it) discard(it) }
+                if (!owns(lease, Transition.SWITCHING)) return@launch
+                Log.e(TAG, failure) { "the stream switch failed" }
+                notice(T.liveTv.channelSwitchFailed(localizedErrorReason(failure)))
+            } finally {
                 finishReplacement(lease, replacement, committed)
                 if (committed) publishWindow()
             }
