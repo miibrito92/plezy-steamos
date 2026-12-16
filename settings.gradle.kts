@@ -20,9 +20,10 @@ plugins {
 
 dependencyResolutionManagement {
     repositories {
-        // dev.edde746's libraries (kmp-kit, mpv-build) come only from their Maven repository.
+        // dev.edde746's libraries (kmp-kit, mpv-build) come only from their Maven repository, and (steamos fork)
+        // from Maven local, where the fork's mpv engine (dev.edde746:mpv-engine-*:*-steamos.*) is published.
         exclusiveContent {
-            forRepository { maven("https://edde746.github.io/maven/") }
+            forRepositories(mavenLocal(), maven("https://edde746.github.io/maven/"))
             filter { includeGroup("dev.edde746") }
         }
         google()

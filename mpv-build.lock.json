@@ -45,13 +45,13 @@
           "checksum": "b9351ff9a1278094e41e586fcd28d66e2833e31e7643a170922a8a71075f45f4"
         },
         "x86_64": {
-          "asset": "libmpv-linux-3945c176f80d-x86_64.tar.zst",
-          "assetBase": "https://github.com/edde746/mpv-build/releases/download/binaries-561d7933e14d",
-          "checksum": "6c10a2d7265fa4cad7bd22897608ed396183f14ee13bdc8bc30c49585cc635dc"
+          "asset": "libmpv-linux-e0d84743ed2f-x86_64.tar.zst",
+          "assetBase": "https://github.com/miibrito92/mpv-build-steamos/releases/download/libmpv-linux-e0d84743ed2f",
+          "checksum": "d32709ffb680e9c59eec50e317c4b3e604a2c8997134279e439259fb28d82734"
         }
       },
       "commit": "0d2ea973d41f26144e223336e67773b17057078a",
-      "key": "3945c176f80d",
+      "key": "e0d84743ed2f",
       "symbols": {
         "aarch64": {
           "asset": "libmpv-linux-3945c176f80d-aarch64-symbols.zip",

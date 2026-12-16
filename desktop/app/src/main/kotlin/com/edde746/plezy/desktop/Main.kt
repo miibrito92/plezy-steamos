@@ -547,7 +547,7 @@ private class DesktopApp(
     private val deviceFeatures by lazy {
         (
             displayMatching?.features()
-                ?: DeviceFeatures(hardwareDecoding = true, hdr = isLinux && WaylandSession.compositorDescribesHdr, matchFrameRate = false, audioPassthrough = isLinux)
+                ?: DeviceFeatures(hardwareDecoding = true, hdr = isLinux && (WaylandSession.compositorDescribesHdr || com.edde746.plezy.desktop.linux.Gamescope.active), matchFrameRate = false, audioPassthrough = isLinux)
             ).copy(memoryBytes = DesktopMemory.totalBytes())
     }
 

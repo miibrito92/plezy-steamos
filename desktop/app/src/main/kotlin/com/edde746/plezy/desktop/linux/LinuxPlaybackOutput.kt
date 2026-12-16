@@ -16,7 +16,7 @@ import com.edde746.plezy.playback.output.awaitHdrOutput
  */
 internal class LinuxPlaybackOutput(private val engine: MpvPlayerEngine) : PlaybackOutputHost {
     override suspend fun display(): DisplayInfo {
-        val hdr = WaylandSession.compositorDescribesHdr
+        val hdr = WaylandSession.compositorDescribesHdr || Gamescope.active
         return DisplayInfo(modes = emptyList(), current = null, hdrSupported = hdr, hdrEnabled = hdr)
     }
 
