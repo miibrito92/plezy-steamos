@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+"""plezy3: keeps the steamos fork of Plezy 3 current with upstream, for this PC.
+
+Commands:
+  status            what is installed, what upstream has
+  update            moves the fork onto upstream's newest 3.x release (and the engine onto the mpv-build release
+                    that one uses, rebuilding libmpv in docker when needed), builds, tests and installs it;
+                    --force rebuilds and installs even when nothing changed
+  install           builds, tests and installs the fork as it is now (after local changes)
+  rollback          switches back to the previous install
+
+The fork's commits are replayed onto the new release on side branches (steamos-3-update, steamos-update); only a
+build that passes its tests is installed, and only then do steamos-3 and steamos move on. A conflict or a failure
+leaves the installed version and both branches as they were, and says so in a desktop notification and the log.
+
+Conflicts in the files the fork pins its engine in (the version catalog, the libmpv lock, the Maven repositories,
+the engine's version) resolve to upstream's side; the pins are written back after the replay.
+
+Installs live in ~/.local/share/plezy-steamos3/versions/<label>, `current` naming the one the launcher starts.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+HOME = Path.home()
+APP = HOME / "Projects/plezy-steamos-3"          # worktree of the fork, branch steamos-3
+APP_BRANCH = "steamos-3"
+APP_REMOTE = "upstream"                          # edde746/plezy
+ENGINE = HOME / "Projects/mpv-build-steamos"     # mpv-build fork, branch steamos
+ENGINE_BRANCH = "steamos"
+ENGINE_REMOTE = "origin"                         # edde746/mpv-build
+JDK = HOME / ".local/share/plezy-plus/jdk21"
+ANDROID_SDK = HOME / ".local/share/plezy-plus/android-sdk"
+ROOT = HOME / ".local/share/plezy-steamos3"
+VERSIONS = ROOT / "versions"
+STATE = ROOT / "state.json"
+LOGS = ROOT / "update-logs"
+ARTIFACT_CACHE = HOME / ".gradle/caches/mpv-artifacts"
+DIST = "desktop/app/build/compose/binaries/main/app/Plezy"
+KEEP_VERSIONS = 3
+
+# The fork's own tests, run before an install.
+APP_TESTS = [
+    ":shared:jvmTest",
+    "--tests", "com.edde746.plezy.iptv.*",
+    "--tests", "com.edde746.plezy.presentation.player.*",
+    "--tests", "com.edde746.plezy.presentation.livetv.*",
+    "--tests", "com.edde746.plezy.livetv.*",
+]
+
+APP_PIN_FILES = {"gradle/libs.versions.toml", "mpv-build.lock.json", "settings.gradle.kts"}
+ENGINE_PIN_FILES = {"kotlin/gradle.properties"}
+RELEASE = re.compile(r"^3\.\d+\.\d+(-beta\.\d+)?$")
+
+log_file: Path | None = None
+
+
+class Failure(Exception):
+    pass
+
+
+def log(msg: str) -> None:
+    line = f"[{dt.datetime.now():%H:%M:%S}] {msg}"
+    print(line, flush=True)
+    if log_file:
+        with log_file.open("a") as f:
+            f.write(line + "\n")
+
+
+def run(cmd: list[str], cwd: Path | None = None, env: dict | None = None, check: bool = True, quiet: bool = False) -> str:
+    full_env = {**os.environ, **(env or {})}
+    p = subprocess.run(cmd, cwd=cwd, env=full_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if log_file and not quiet:
+        with log_file.open("a") as f:
+            f.write(f"$ {' '.join(cmd)}  (in {cwd})\n{p.stdout}\n")
+    if check and p.returncode != 0:
+        tail = "\n".join(p.stdout.strip().splitlines()[-15:])
+        raise Failure(f"{' '.join(cmd[:3])} failed ({p.returncode}):\n{tail}")
+    return p.stdout
+
+
+def git(repo: Path, *args: str, check: bool = True) -> str:
+    return run(["git", *args], cwd=repo, check=check, quiet=True).strip()
+
+
+def notify(title: str, body: str, urgent: bool = False) -> None:
+    try:
+        subprocess.run(["notify-send", "-a", "Plezy updater", *(["-u", "critical"] if urgent else []), title, body],
+                       timeout=10, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def vkey(tag: str) -> tuple:
+    """3.0.0-beta.10 < 3.0.0; numbers compare as numbers."""
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)(?:-beta\.(\d+))?$", tag)
+    if not m:
+        return (0,)
+    a, b, c, beta = m.groups()
+    return (int(a), int(b), int(c), int(beta) if beta else 1 << 30)
+
+
+def state() -> dict:
+    try:
+        return json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(s: dict) -> None:
+    ROOT.mkdir(parents=True, exist_ok=True)
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(s, indent=2) + "\n")
+    tmp.replace(STATE)
+
+
+def clean(repo: Path) -> None:
+    dirty = [l for l in git(repo, "status", "--porcelain", "--untracked-files=no").splitlines() if l.strip()]
+    if dirty:
+        raise Failure(f"{repo} has uncommitted changes:\n" + "\n".join(dirty[:10]))
+
+
+def app_base(rev: str = APP_BRANCH) -> str:
+    return git(APP, "describe", "--tags", "--abbrev=0", "--match", "3.*", rev)
+
+
+def engine_base(rev: str = ENGINE_BRANCH) -> str:
+    return git(ENGINE, "describe", "--tags", "--abbrev=0", "--match", "kotlin/v*", rev)
+
+
+def latest_release() -> str:
+    tags = [t for t in git(APP, "tag", "--list", "3.*").split() if RELEASE.match(t)]
+    if not tags:
+        raise Failure("no 3.x release tags upstream")
+    return max(tags, key=vkey)
+
+
+def upstream_engine_version(tag: str) -> str:
+    toml = git(APP, "show", f"{tag}:gradle/libs.versions.toml")
+    m = re.search(r'^edde746-mpv\s*=\s*"([^"]+)"', toml, re.M)
+    if not m:
+        raise Failure(f"no edde746-mpv version in {tag}'s version catalog")
+    return m.group(1)
+
+
+def replay(repo: Path, branch: str, work: str, onto: str, base: str, pin_files: set[str]) -> None:
+    """Replays branch's commits after base onto onto, on work; pin-file conflicts take onto's side."""
+    git(repo, "checkout", "-q", "-B", work, branch)
+    if subprocess.run(["git", "merge-base", "--is-ancestor", onto, work], cwd=repo).returncode == 0:
+        return  # already on it
+    env = {"GIT_EDITOR": "true", "GIT_COMMITTER_NAME": git(repo, "log", "-1", "--format=%cn", branch),
+           "GIT_COMMITTER_EMAIL": git(repo, "log", "-1", "--format=%ce", branch)}
+    p = subprocess.run(["git", "rebase", "-q", "--onto", onto, base], cwd=repo, env={**os.environ, **env},
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    while p.returncode != 0:
+        conflicted = set(git(repo, "diff", "--name-only", "--diff-filter=U").split())
+        if not conflicted:
+            # Nothing left to apply in this commit (upstream has it now).
+            p = subprocess.run(["git", "rebase", "--skip"], cwd=repo, env={**os.environ, **env},
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            continue
+        if not conflicted <= pin_files:
+            git(repo, "rebase", "--abort", check=False)
+            git(repo, "checkout", "-q", branch)
+            raise Failure(f"replaying {branch} onto {onto} conflicts in: {', '.join(sorted(conflicted))}")
+        log(f"  {', '.join(sorted(conflicted))}: upstream's side (pins written back after)")
+        for f in conflicted:
+            git(repo, "checkout", "--ours", "--", f)  # during a rebase, "ours" is the side replayed onto
+            git(repo, "add", f)
+        p = subprocess.run(["git", "rebase", "--continue"], cwd=repo, env={**os.environ, **env},
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if p.returncode != 0 and "nothing to commit" in p.stdout:
+            p = subprocess.run(["git", "rebase", "--skip"], cwd=repo, env={**os.environ, **env},
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+
+def commit_if_changed(repo: Path, files: list[str], message: str) -> bool:
+    git(repo, "add", *files)
+    if subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=repo).returncode == 0:
+        return False
+    author = git(repo, "log", "-1", "--format=%an <%ae>")
+    name, email = re.match(r"(.*) <(.*)>", author).groups()
+    run(["git", "-c", f"user.name={name}", "-c", f"user.email={email}", "commit", "-q", "-m",
+         message + "\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"], cwd=repo, quiet=True)
+    return True
+
+
+# The engine and libmpv.
+
+def engine_env() -> dict:
+    return {"JAVA_HOME": str(JDK), "ANDROID_HOME": str(ANDROID_SDK)}
+
+
+def set_engine_version(version: str) -> None:
+    p = ENGINE / "kotlin/gradle.properties"
+    text = p.read_text()
+    new = re.sub(r"^mpvEngine\.version=.*$", f"mpvEngine.version={version}", text, flags=re.M)
+    if new != text:
+        p.write_text(new)
+
+
+def libmpv_key() -> str:
+    out = run([sys.executable, "scripts/keys.py", "keys", "--platform-group", "linux"], cwd=ENGINE, quiet=True)
+    return json.loads(out)["libmpv-linux"]
+
+
+def libmpv_artifact(key: str) -> tuple[str, str] | None:
+    """(asset name, sha256) of the built libmpv for key, when it is in Gradle's artifact cache."""
+    name = f"libmpv-linux-{key}-x86_64.tar.zst"
+    for d in ARTIFACT_CACHE.glob("*"):
+        if (d / name).is_file():
+            return name, d.name
+    return None
+
+
+def build_libmpv(key: str) -> tuple[str, str]:
+    log(f"building libmpv {key} in docker (about half an hour)")
+    image = re.search(r"^image=(.*)$", (ENGINE / "toolchain/linux.txt").read_text(), re.M).group(1).strip()
+    run(["docker", "run", "--rm", "-v", f"{ENGINE}:/work", image, "rm", "-rf", "/work/libmpv-prefix", "/work/dist"])
+    run(["bash", "platforms/linux/container-build.sh"], cwd=ENGINE,
+        env={"KEY": key, "ARCH": "x86_64", "JOBS": str(os.cpu_count() or 8)})
+    name = f"libmpv-linux-{key}-x86_64.tar.zst"
+    built = ENGINE / "dist/release" / name
+    if not built.is_file():
+        raise Failure(f"libmpv build left no {name}")
+    sha = hashlib.sha256(built.read_bytes()).hexdigest()
+    (ARTIFACT_CACHE / sha).mkdir(parents=True, exist_ok=True)
+    shutil.copy2(built, ARTIFACT_CACHE / sha / name)
+    return name, sha
+
+
+def publish_engine() -> None:
+    log("publishing the engine to Maven local")
+    run(["./gradlew", "--no-daemon", "-q", ":mpv-engine-core:publishToMavenLocal", ":mpv-engine-desktop:publishToMavenLocal"],
+        cwd=ENGINE / "kotlin", env=engine_env())
+
+
+def write_app_pins(engine_version: str, key: str, asset: str, sha: str) -> None:
+    toml = APP / "gradle/libs.versions.toml"
+    t = toml.read_text()
+    toml.write_text(re.sub(r'^edde746-mpv\s*=\s*"[^"]*"', f'edde746-mpv = "{engine_version}"', t, count=1, flags=re.M))
+
+    lock = APP / "mpv-build.lock.json"
+    d = json.loads(lock.read_text())
+    linux = d["artifacts"]["linux"]
+    entry = linux["libmpv"]["x86_64"] if "libmpv" in linux else linux["x86_64"]
+    entry["asset"] = asset
+    entry["checksum"] = sha
+    entry["assetBase"] = f"https://github.com/miibrito92/mpv-build-steamos/releases/download/libmpv-linux-{key}"
+    linux["key"] = key
+    lock.write_text(json.dumps(d, indent=2, ensure_ascii=False) + "\n")
+
+    settings = APP / "settings.gradle.kts"
+    s = settings.read_text()
+    if "mavenLocal()" not in s:
+        s2 = s.replace('forRepository { maven("https://edde746.github.io/maven/") }',
+                       'forRepositories(mavenLocal(), maven("https://edde746.github.io/maven/"))')
+        if s2 == s:
+            raise Failure("couldn't add Maven local to settings.gradle.kts: upstream changed its repositories")
+        settings.write_text(s2)
+
+
+def lock_linux_entry() -> dict:
+    d = json.loads((APP / "mpv-build.lock.json").read_text())
+    linux = d["artifacts"]["linux"]
+    return linux["libmpv"]["x86_64"] if "libmpv" in linux else linux["x86_64"]
+
+
+# Build, test, install.
+
+def build_app(refresh: bool) -> Path:
+    log("building the app")
+    env = {"JAVA_HOME": str(JDK)}
+    args = ["./gradlew", "--no-daemon", "-q", "-Pplezy.android=false"] + (["--refresh-dependencies"] if refresh else [])
+    run(args + [":app-desktop:createDistributable"], cwd=APP, env=env)
+    log("running the fork's tests")
+    run(["./gradlew", "--no-daemon", "-q", "-Pplezy.android=false", *APP_TESTS], cwd=APP, env=env)
+    dist = APP / DIST
+    if not (dist / "bin/Plezy").is_file():
+        raise Failure("the build left no bin/Plezy")
+    return dist
+
+
+def install(dist: Path, label: str, info: dict) -> None:
+    VERSIONS.mkdir(parents=True, exist_ok=True)
+    target = VERSIONS / label
+    if target.exists():
+        shutil.rmtree(target)
+    shutil.copytree(dist, target, symlinks=True)
+    current = ROOT / "current"
+    previous = current.resolve() if current.is_symlink() else None
+    tmp = ROOT / "current.tmp"
+    if tmp.is_symlink() or tmp.exists():
+        tmp.unlink()
+    tmp.symlink_to(target)
+    tmp.replace(current)
+    s = state()
+    s.update(info)
+    s["installed"] = label
+    s["installed_at"] = dt.datetime.now().isoformat(timespec="seconds")
+    if previous and previous != target:
+        s["previous"] = previous.name
+    save_state(s)
+    keep = {label, s.get("previous")}
+    olds = sorted((p for p in VERSIONS.iterdir() if p.is_dir() and p.name not in keep), key=lambda p: p.stat().st_mtime)
+    for p in olds[: max(0, len(olds) - (KEEP_VERSIONS - len(keep)))]:
+        shutil.rmtree(p, ignore_errors=True)
+    log(f"installed {label}")
+
+
+# Commands.
+
+def cmd_status(_a) -> int:
+    s = state()
+    print(f"installed:  {s.get('installed', '(none)')}  {s.get('installed_at', '')}")
+    print(f"previous:   {s.get('previous', '(none)')}")
+    git(APP, "fetch", "-q", APP_REMOTE, "--tags", check=False)
+    print(f"fork base:  {app_base()}  ({APP_BRANCH} at {git(APP, 'rev-parse', '--short', APP_BRANCH)})")
+    print(f"upstream:   {latest_release()}")
+    print(f"engine:     {engine_base()}  ({ENGINE_BRANCH} at {git(ENGINE, 'rev-parse', '--short', ENGINE_BRANCH)}), "
+          f"libmpv {s.get('libmpv_key', '?')}")
+    return 0
+
+
+def do_update(force: bool, follow_upstream: bool) -> int:
+    for repo in (APP, ENGINE):
+        clean(repo)
+    s = state()
+    base = app_base()
+    target = base
+    if follow_upstream:
+        log("fetching upstream")
+        git(APP, "fetch", "-q", APP_REMOTE, "--tags")
+        git(ENGINE, "fetch", "-q", ENGINE_REMOTE, "--tags")
+        target = latest_release()
+    head = git(APP, "rev-parse", APP_BRANCH)
+    if target == base and s.get("app_commit") == head and not force:
+        log(f"up to date ({s.get('installed')})")
+        return 0
+
+    app_work = APP_BRANCH
+    engine_work = ENGINE_BRANCH
+    try:
+        # The app onto the release.
+        if target != base:
+            log(f"replaying the fork from {base} onto {target}")
+            app_work = f"{APP_BRANCH}-update"
+            replay(APP, APP_BRANCH, app_work, target, base, APP_PIN_FILES)
+        else:
+            git(APP, "checkout", "-q", APP_BRANCH)
+
+        # The engine onto the mpv-build release that one uses.
+        wanted = upstream_engine_version(target)
+        wanted_tag = f"kotlin/v{wanted}"
+        current_tag = engine_base()
+        engine_moved = wanted_tag != current_tag
+        if engine_moved:
+            if not git(ENGINE, "tag", "--list", wanted_tag):
+                raise Failure(f"{target} uses mpv-build {wanted}, which has no {wanted_tag} tag")
+            log(f"replaying the engine from {current_tag} onto {wanted_tag}")
+            engine_work = f"{ENGINE_BRANCH}-update"
+            replay(ENGINE, ENGINE_BRANCH, engine_work, wanted_tag, current_tag, ENGINE_PIN_FILES)
+        else:
+            git(ENGINE, "checkout", "-q", ENGINE_BRANCH)
+        engine_version = f"{wanted}-steamos.1"
+        set_engine_version(engine_version)
+        commit_if_changed(ENGINE, ["kotlin/gradle.properties"], f"steamos: engine {engine_version}")
+
+        key = libmpv_key()
+        artifact = libmpv_artifact(key)
+        if artifact is None:
+            artifact = build_libmpv(key)
+        asset, sha = artifact
+        republish = engine_moved or s.get("engine_commit") != git(ENGINE, "rev-parse", "HEAD")
+        if republish:
+            publish_engine()
+
+        write_app_pins(engine_version, key, asset, sha)
+        commit_if_changed(APP, sorted(APP_PIN_FILES), f"steamos: engine {engine_version}, libmpv {key}")
+
+        dist = build_app(refresh=republish)
+        app_commit = git(APP, "rev-parse", "HEAD")
+        label = f"{target}-{git(APP, 'rev-parse', '--short', 'HEAD')}"
+        install(dist, label, {
+            "base": target, "app_commit": app_commit, "engine": engine_version,
+            "engine_commit": git(ENGINE, "rev-parse", "HEAD"), "libmpv_key": key,
+        })
+    except Failure as e:
+        log(f"FAILED: {e}")
+        # Back to the branches as they were; the side branches stay for a look.
+        git(APP, "checkout", "-q", "-f", APP_BRANCH, check=False)
+        git(ENGINE, "checkout", "-q", "-f", ENGINE_BRANCH, check=False)
+        notify("Plezy update failed", f"{target}: {str(e).splitlines()[0]}\nLog: {log_file}", urgent=True)
+        return 1
+
+    # Success: the branches move on.
+    if app_work != APP_BRANCH:
+        git(APP, "checkout", "-q", "-B", APP_BRANCH, app_work)
+        git(APP, "branch", "-q", "-D", app_work)
+    if engine_work != ENGINE_BRANCH:
+        git(ENGINE, "checkout", "-q", "-B", ENGINE_BRANCH, engine_work)
+        git(ENGINE, "branch", "-q", "-D", engine_work)
+    save_state({**state(), "app_commit": git(APP, "rev-parse", "HEAD")})
+    if target != base:
+        notify("Plezy updated", f"Plezy {target} with the steamos changes is installed.")
+    return 0
+
+
+def cmd_update(a) -> int:
+    return do_update(force=a.force, follow_upstream=True)
+
+
+def cmd_install(_a) -> int:
+    return do_update(force=True, follow_upstream=False)
+
+
+def cmd_rollback(_a) -> int:
+    s = state()
+    prev = s.get("previous")
+    if not prev or not (VERSIONS / prev).is_dir():
+        print("no previous install to go back to")
+        return 1
+    current = ROOT / "current"
+    tmp = ROOT / "current.tmp"
+    if tmp.is_symlink() or tmp.exists():
+        tmp.unlink()
+    tmp.symlink_to(VERSIONS / prev)
+    tmp.replace(current)
+    s["previous"], s["installed"] = s.get("installed"), prev
+    save_state(s)
+    print(f"now on {prev}")
+    return 0
+
+
+def main() -> int:
+    global log_file
+    ap = argparse.ArgumentParser(prog="plezy3", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status").set_defaults(fn=cmd_status)
+    u = sub.add_parser("update")
+    u.add_argument("--force", action="store_true", help="build and install even when nothing changed")
+    u.set_defaults(fn=cmd_update)
+    sub.add_parser("install").set_defaults(fn=cmd_install)
+    sub.add_parser("rollback").set_defaults(fn=cmd_rollback)
+    a = ap.parse_args()
+    if a.cmd in ("update", "install"):
+        LOGS.mkdir(parents=True, exist_ok=True)
+        log_file = LOGS / f"{a.cmd}-{dt.datetime.now():%Y%m%d-%H%M%S}.log"
+        for old in sorted(LOGS.glob("*.log"))[:-10]:
+            old.unlink(missing_ok=True)
+    try:
+        return a.fn(a)
+    except Failure as e:
+        log(f"FAILED: {e}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
