@@ -78,6 +78,22 @@ class LiveTvStoreTest {
     }
 
     @Test
+    fun backFromThePlayerTheScreenTakesTheFocusAgain() = runTest {
+        // steamos fork: the screen is rebuilt after the player; whatever started the channel, focus goes back into it.
+        val screen = screen()
+        screen.store.setShown(true)
+        runCurrent()
+        screen.store.focusHandled()
+        assertNull(screen.state.focus, "the first show asks for nothing more")
+        screen.store.setShown(false)
+        screen.store.setShown(true)
+        runCurrent()
+        assertEquals(LiveTvFocusTarget.RETURN, screen.state.focus)
+        screen.store.focusHandled()
+        assertNull(screen.state.focus)
+    }
+
+    @Test
     fun anInterleavedOrderAcrossServersSurvivesAReload() = runTest {
         val order = FavoriteOrderOnDevice()
         val plex = listOf(favoriteOn("server-a", "a1"), favoriteOn("server-a", "a2"))

@@ -78,6 +78,12 @@ enum class LiveTvFocusTarget {
 
     /** The guide search's first result. */
     SEARCH_RESULT,
+
+    /**
+     * steamos fork: back from the player (the screen was rebuilt, nothing has focus): the selected tab's content, the
+     * guide where its own focus was.
+     */
+    RETURN,
 }
 
 /**

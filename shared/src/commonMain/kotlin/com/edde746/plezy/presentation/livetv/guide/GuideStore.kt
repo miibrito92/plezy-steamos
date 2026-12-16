@@ -102,10 +102,6 @@ class GuideStore(
 
     private var focus = GuideFocus()
     private var hasFocus = false
-
-    // steamos fork: a channel tuned from the focused guide takes the focus back when the guide shows again after the
-    // player (the screen is rebuilt then, and with a side navigation nothing else puts focus into it).
-    private var refocusOnReturn = false
     private var pendingFocus = false
     private var pendingJump: Pair<LiveTvChannel, LiveTvProgram?>? = null
     private var menu: GuideMenu? = null
@@ -202,6 +198,12 @@ class GuideStore(
         } else {
             GuideFocus(zone = GuideZone.TIME_NAV, timeNavItem = GuideTimeNavItem.DAY)
         }
+        focusRequest++
+        publish()
+    }
+
+    /** steamos fork: asks for the platform's focus where the guide's own focus is (back from the player). */
+    fun takeFocus() {
         focusRequest++
         publish()
     }
@@ -670,11 +672,6 @@ class GuideStore(
 
     /** Back on screen: the recordings again; a stale now-anchored window to now, else after a long absence the view. */
     private fun resumed() {
-        if (refocusOnReturn) {
-            refocusOnReturn = false
-            focusRequest++
-            publish()
-        }
         refreshScheduledKeys()
         val hidden = hiddenSince
         hiddenSince = null
@@ -698,7 +695,6 @@ class GuideStore(
     }
 
     private fun emit(event: GuideEvent) {
-        if (event is GuideEvent.Tune && hasFocus) refocusOnReturn = true
         eventChannel.trySend(event)
     }
 
