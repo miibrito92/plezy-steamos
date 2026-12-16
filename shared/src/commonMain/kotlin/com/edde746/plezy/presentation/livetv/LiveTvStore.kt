@@ -146,7 +146,19 @@ class LiveTvStore(
         guide.refresh.setShown(shown)
         whatsOn.refresh.setShown(shown)
         recordings.refresh.setShown(shown)
+        // steamos fork: shown again (back from the player, which the screen was left for): focus goes back into it,
+        // however the channel was started (the guide, a sheet, a search, another tab).
+        if (shown) {
+            if (shownBefore) {
+                focus = LiveTvFocusTarget.RETURN
+                publish()
+            }
+            shownBefore = true
+        }
     }
+
+    /** steamos fork: the screen was shown before ([setShown]). */
+    private var shownBefore = false
 
     /** The platform's 24-hour clock setting changed. */
     fun setUse24HourClock(use24HourClock: Boolean) {

@@ -233,6 +233,11 @@ internal fun LiveTvContent(stores: LiveTvStores, artwork: (serverId: String?, pa
             LiveTvFocusTarget.TAB_BAR -> tabFocus.requestFocus()
             LiveTvFocusTarget.ACTIONS -> actionsFocus.requestFocus()
             LiveTvFocusTarget.SEARCH_RESULT -> searchResult.requestFocus()
+            LiveTvFocusTarget.RETURN -> when {
+                current.selectedTab != LiveTvTab.GUIDE -> contentFocus.requestFocus()
+                current.favoritesEmpty != null -> showAllFocus.requestFocus()
+                else -> stores.guide.takeFocus()
+            }
         }
         store.focusHandled()
     }
