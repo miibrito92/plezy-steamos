@@ -149,6 +149,12 @@ internal interface SettingsSession {
 
     /** Shows [text] over the app as an error ([com.edde746.plezy.app.AppSession.notify]): a page's write that failed. */
     fun notifyError(text: String)
+
+    /** steamos fork: the IPTV sources (Settings → IPTV); null where there are none to keep. */
+    val iptv: com.edde746.plezy.iptv.IptvRegistry? get() = null
+
+    /** steamos fork: Live TV looks for its sources again, after an IPTV change. */
+    suspend fun refreshLiveTv() = Unit
 }
 
 /**
@@ -194,6 +200,8 @@ class SettingsStores internal constructor(
         SettingsPageId.SUBTITLE_FONT -> SubtitleFontPage(graph.data.deviceSettings, checkNotNull(platform.subtitleFonts) { "No subtitle fonts here" }, scope)
         SettingsPageId.ABOUT -> AboutPage(graph.data.deviceSettings, graph.appVersion, graph.secrets.unprotectedFile, scope)
         SettingsPageId.ACCOUNT_PREFERENCES -> AccountPreferencesPage(graph.data.deviceSettings, session, arg, scope)
+        SettingsPageId.IPTV -> IptvPage(graph.data.deviceSettings, session, scope)
+        SettingsPageId.IPTV_SOURCE -> IptvSourcePage(graph.data.deviceSettings, session, checkNotNull(arg) { "Which IPTV source?" }, scope)
         else -> throw IllegalArgumentException("$id isn't a row page")
     }
 

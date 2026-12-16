@@ -110,6 +110,15 @@ internal class FakeSettingsSession : SettingsSession {
     override fun notifyError(text: String) {
         notices += text
     }
+
+    /** steamos fork: the IPTV sources Settings → IPTV edits; none unless a test sets them. */
+    var iptvRegistry: com.edde746.plezy.iptv.IptvRegistry? = null
+    override val iptv: com.edde746.plezy.iptv.IptvRegistry? get() = iptvRegistry
+    var liveTvRefreshes = 0
+
+    override suspend fun refreshLiveTv() {
+        liveTvRefreshes++
+    }
 }
 
 /** External players on [platform]; detection answers from [probe]; launches succeed. */

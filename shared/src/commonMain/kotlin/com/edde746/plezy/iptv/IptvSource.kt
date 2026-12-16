@@ -52,6 +52,10 @@ data class IptvSourceConfig(
 ) {
     override fun toString(): String = "IptvSourceConfig(id=$id, name=$name, type=$type)"
 
+    /** Everything it needs to load: an address, and for Xtream a login. */
+    val complete: Boolean
+        get() = playlist.isNotBlank() && (type == IptvSourceType.M3U || (!username.isNullOrBlank() && !password.isNullOrBlank()))
+
     fun toJson(): JsonObject = buildJsonObject {
         put("id", id)
         put("name", name)
@@ -70,9 +74,9 @@ data class IptvSourceConfig(
             val o = json as? JsonObject ?: return null
             fun str(name: String) = (o[name] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
             val type = if (str("type") == IptvSourceType.XTREAM.id) IptvSourceType.XTREAM else IptvSourceType.M3U
-            val playlist = str("playlist") ?: str("server") ?: return null
+            // A source being set up in Settings may lack its address or login: kept, but not loaded ([complete]).
+            val playlist = str("playlist") ?: str("server") ?: ""
             val id = str("id")?.takeIf { validId.matches(it) } ?: "iptv"
-            if (type == IptvSourceType.XTREAM && str("username") == null) return null
             return IptvSourceConfig(
                 id = id,
                 name = str("name") ?: "IPTV",
@@ -121,6 +125,11 @@ class IptvSourceStore(private val filesDirectory: String, private val secrets: S
         SystemFileSystem.createDirectories(directory)
         val json = buildJsonObject { put("sources", JsonArray(sources.map { it.toJson() })) }
         SystemFileSystem.sink(file).buffered().use { it.writeString(Json { prettyPrint = true }.encodeToString(JsonObject.serializer(), json)) }
+    }
+
+    /** Deletes source [id]'s stored password. */
+    suspend fun forgetPassword(id: String) {
+        runCatching { secrets.delete(passwordKey(id)) }
     }
 
     private companion object {

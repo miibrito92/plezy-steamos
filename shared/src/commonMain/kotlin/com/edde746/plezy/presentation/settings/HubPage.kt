@@ -139,6 +139,13 @@ internal class HubPage(
         return listOfNotNull(
             rows.link(ADD_CONNECTION, T.connections.addConnection, addSubtitle, SettingIcon.ADD_LINK) { emit(SettingsEvent.OpenExternal(ExternalTarget.ADD_CONNECTION)) },
             rows.link(PROFILES, T.profiles.manageProfiles, profilesSubtitle, SettingIcon.GROUP) { emit(SettingsEvent.OpenExternal(ExternalTarget.PROFILES)) },
+            // steamos fork: the IPTV sources.
+            session.iptv?.let {
+                rows.page(
+                    IPTV, "IPTV", iptvText("M3U playlists and Xtream accounts in Live TV", "Listas M3U e contas Xtream na TV em direto"),
+                    SettingIcon.LIVE_TV, SettingsPageId.IPTV,
+                )
+            },
             accounts.takeIf { it.isNotEmpty() }?.let { list ->
                 val subtitle = list.singleOrNull()?.let { T.accountPreferences.hubSubtitleSingle(it.target.label) }
                     ?: T.accountPreferences.hubSubtitleMultiple(list.size)
@@ -426,6 +433,7 @@ internal class HubPage(
         const val ADD_CONNECTION = "add_connection"
         const val PROFILES = "profiles"
         const val ACCOUNT_PREFERENCES = "account_preferences"
+        const val IPTV = "iptv"
         const val LOGOUT = "logout"
         const val DOWNLOAD_LOCATION = "download_location"
         const val DOWNLOAD_ON_WIFI_ONLY = "download_on_wifi_only"
