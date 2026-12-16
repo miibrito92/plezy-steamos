@@ -309,7 +309,8 @@ internal data class LabelLine(val text: String, val style: TextStyle, val color:
 internal fun CardLabel(lines: List<LabelLine>, shown: Boolean, focused: () -> Boolean = { false }) {
     val text = LocalCardText.current ?: rememberCardText()
     val overflows = remember { mutableStateOf(false) }
-    val canScroll = shown && lines.first().lines == 1 && focused() && isFocusVisible() && overflows.value
+    // steamos fork: titles never scroll; a long one ends in an ellipsis (the scroll read as a cut-off card on the TV).
+    val canScroll = TITLES_SCROLL && shown && lines.first().lines == 1 && focused() && isFocusVisible() && overflows.value
     val waited = if (canScroll) {
         produceState(false, lines.first().text) {
             delay(MARQUEE_DELAY_MILLIS)
@@ -335,6 +336,9 @@ internal fun CardLabel(lines: List<LabelLine>, shown: Boolean, focused: () -> Bo
         }
     }
 }
+
+/** steamos fork: whether a focused card's cut-off title scrolls (upstream: it does). */
+private const val TITLES_SCROLL = false
 
 /** Fades out the first and last [MARQUEE_FADE] of a scrolling title's line: where its text leaves and comes back. */
 private fun Modifier.marqueeEdges(): Modifier = graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }

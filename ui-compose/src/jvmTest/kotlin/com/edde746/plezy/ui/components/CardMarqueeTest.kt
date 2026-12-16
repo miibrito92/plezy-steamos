@@ -36,6 +36,7 @@ import kotlin.test.assertNotEquals
 @OptIn(ExperimentalTestApi::class)
 class CardMarqueeTest {
     @Test
+    @kotlin.test.Ignore // steamos fork: titles never scroll (PosterCard's TITLES_SCROLL).
     fun onlyTheFocusedCardsLongTitleScrollsAndIsBackAtItsStartWhenFocusLeaves() = runComposeUiTest {
         cards()
         val first = label(FIRST)
