@@ -11,6 +11,8 @@
 //  - --layers: gamescope ignores subsurfaces below their parent and shows HDR only on a window's main surface. The app's
 //    main surface becomes a subsurface over a root of the bridge's, and the subsurface the app puts below its main
 //    surface (its video) draws into that root instead.
+//    While the video plays the window is redrawn at every refresh. A display with variable refresh would otherwise
+//    follow the video's 24 frames a second, below what it can show evenly (GAMESCOPE_BRIDGE_NO_KEEPALIVE=1: it does).
 //  - --fullscreen: the window is always fullscreen (gamescope gives it the output's size only then).
 //  - --tv-scale: the app draws at the scale that makes its window 720 units high (3 on a 4K TV), told through
 //    wp_fractional_scale_v1; gamescope has no scale of its own. Sizes and pointer positions change units on the way.
@@ -31,6 +33,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <fcntl.h>
 #include <fstream>
@@ -125,6 +128,64 @@ static uint32_t g_scale = 120;
 static uint32_t toPixels(uint32_t v) { return static_cast<uint32_t>((static_cast<int64_t>(static_cast<int32_t>(v)) * g_scale + 60) / 120); }
 static uint32_t toUnits(uint32_t v) { return static_cast<uint32_t>((static_cast<int64_t>(static_cast<int32_t>(v)) * 120 + g_scale / 2) / g_scale); }
 
+static uint64_t nowNs() {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return static_cast<uint64_t>(t.tv_sec) * 1000000000ull + static_cast<uint64_t>(t.tv_nsec);
+}
+
+/** The video's frame timing, logged every 10 s: when the app gave each frame and when gamescope showed it. */
+struct FrameStats {
+    uint64_t start = 0, lastCommit = 0, lastShown = 0, refresh = 0, lastSerial = 0;
+    uint32_t commits = 0, shown = 0, dropped = 0;
+    double latencySum = 0, latencyMax = 0;
+    std::map<uint64_t, uint64_t> given;           // serial -> commit time
+    std::map<int, int> commitGaps, shownGaps;     // ms -> count
+
+    static std::string list(const std::map<int, int>& m) {
+        std::string out;
+        for (const auto& [ms, n] : m) out += (out.empty() ? "" : " ") + std::to_string(ms) + "ms:" + std::to_string(n);
+        return out;
+    }
+    bool vrr = false;
+    uint64_t commit(uint32_t& redraws) {
+        const uint64_t now = nowNs();
+        if (lastCommit && now - lastCommit < 1000000000ull) commitGaps[static_cast<int>((now - lastCommit + 500000) / 1000000)]++;
+        lastCommit = now;
+        commits++;
+        given[++lastSerial] = now;
+        while (given.size() > 100) given.erase(given.begin());
+        if (!start) start = now;
+        if (now - start > 10000000000ull) {
+            logf("video: %u frames in %.1f s, %u dropped, display %.2f Hz%s, %.0f redraws/s, shown after %.1f ms (max %.1f); given every %s; shown every %s",
+                commits, static_cast<double>(now - start) / 1e9, dropped, refresh ? 1e9 / static_cast<double>(refresh) : 0.0, vrr ? " (variable)" : "",
+                redraws / (static_cast<double>(now - start) / 1e9),
+                shown ? latencySum / shown : 0.0, latencyMax, list(commitGaps).c_str(), list(shownGaps).c_str());
+            start = now;
+            commits = shown = dropped = redraws = 0;
+            latencySum = latencyMax = 0;
+            commitGaps.clear();
+            shownGaps.clear();
+        }
+        return lastSerial;
+    }
+    void presented(uint64_t serial, uint64_t out) {
+        const auto it = given.find(serial);
+        if (!out) { dropped++; }
+        else {
+            if (lastShown && out > lastShown && out - lastShown < 1000000000ull) shownGaps[static_cast<int>((out - lastShown + 500000) / 1000000)]++;
+            lastShown = out;
+            shown++;
+            if (it != given.end() && out > it->second) {
+                const double ms = static_cast<double>(out - it->second) / 1e6;
+                latencySum += ms;
+                latencyMax = std::max(latencyMax, ms);
+            }
+        }
+        if (it != given.end()) given.erase(it);
+    }
+};
+
 struct Window;
 
 /** The app's wl_surface. */
@@ -134,6 +195,7 @@ struct Surface {
     Description pending, current;
     uint32_t swapchain = 0;    // gamescope_swapchain of its real surface
     bool attached = false;     // an attach is pending
+    FrameStats stats;
     uint32_t w = 0, h = 0;     // the pending (then current) buffer's size; 0: none
 };
 
@@ -145,7 +207,8 @@ struct Obj {
     Window* window = nullptr;               // xdg_surface, xdg_toplevel
     uint32_t parentCid = 0;                 // wl_subsurface: the parent surface
     uint32_t w = 0, h = 0;                  // wl_buffer and the dmabuf params that make it
-    bool zombie = false;                    // the app destroyed it
+    bool paced = false;                     // a frame callback of a main surface
+    bool held = false, goneWhileHeld = false;
 };
 using Ref = std::shared_ptr<Obj>;
 
@@ -155,6 +218,10 @@ struct Window {
     uint32_t mainCid = 0, videoCid = 0;
     uint32_t black = 0, blackW = 0, blackH = 0;
     bool dirty = false, mapped = false, videoShown = false;
+    uint64_t redrawAt = 0;            // when to have it drawn again; 0: not ([Connection::scheduleRedraw])
+    uint64_t videoAt = 0, videoGap = 0; // the video's last frame, and the time between its last two
+    uint64_t mainAt = 0;              // the main surface's last commit
+    uint32_t redraws = 0;
 };
 
 /** One direction's outgoing bytes and file descriptors. */
@@ -396,6 +463,11 @@ private:
     std::vector<std::unique_ptr<Window>> windows;
     uint32_t registry = 0, sync = 0, compositor = 0, subcompositor = 0, shm = 0, factory = 0, control = 0;
     bool hdrDisplay = false;
+    uint64_t refreshNs = 0;
+    uint64_t frameDoneAt = 0; // when the app's main surface was last told to draw
+    struct Held { uint64_t at; Ref callback; Args args; };
+    std::deque<Held> held;    // frame callbacks told later ([paced])
+    bool timing = false; // gamescope reports when it shows a frame (gamescope_swapchain 2)
     uint32_t nextIdentity = 1;
 
     // ---- objects ----
@@ -633,12 +705,38 @@ private:
                 showBlack(*video);
                 return;
             }
+            if (video && s.attached && timing) {
+                const uint64_t serial = s.stats.commit(video->redraws);
+                swapchainOf(o);
+                toServer(s.swapchain, gamescope_swapchain_interface, "set_present_timing",
+                    {U(static_cast<uint32_t>(serial >> 32)), U(static_cast<uint32_t>(serial)), U(0), U(0), U(0)});
+            }
             forward(o, opcode, a);
             if (s.window) mainCommitted(*s.window, s);
+            const bool frame = video && s.attached;
             s.attached = false;
+            if (frame) {
+                const uint64_t now = nowNs();
+                video->videoGap = video->videoAt ? now - video->videoAt : 0;
+                video->videoAt = now;
+                scheduleRedraw(*video);
+            } else if (s.window) {
+                s.window->mainAt = nowNs();
+                scheduleRedraw(*s.window);
+            }
             return;
         }
-        forward(o, opcode, a);
+        const Ref made = forward(o, opcode, a);
+        if (s.window && made) made->paced = true; // wl_surface.frame
+    }
+
+    /** [o]'s gamescope_swapchain, made when first needed. */
+    void swapchainOf(const Ref& o) {
+        Surface& s = *o->surface;
+        if (s.swapchain) return;
+        s.swapchain = own(&gamescope_swapchain_interface, timing ? 2 : 1);
+        bySid[s.swapchain]->surface = o->surface;
+        toServer(factory, gamescope_swapchain_factory_v2_interface, timing ? "create_swapchain_with_timing" : "create_swapchain", {O(o->sid), N(s.swapchain)});
     }
 
     /** Tells gamescope the colour space of [o]'s frames from its next commit on. */
@@ -646,10 +744,7 @@ private:
         Surface& s = *o->surface;
         const Description& d = s.pending;
         if (d.colorspace() != s.current.colorspace() || d.colorspace() != kVkSrgb) {
-            if (!s.swapchain) {
-                s.swapchain = own(&gamescope_swapchain_interface, 1);
-                toServer(factory, gamescope_swapchain_factory_v2_interface, "create_swapchain", {O(o->sid), N(s.swapchain)});
-            }
+            swapchainOf(o);
             const uint32_t cs = d.colorspace();
             toServer(s.swapchain, gamescope_swapchain_interface, "swapchain_feedback",
                 {U(3), U(cs == kVkHdr10Pq ? kVkA2B10G10R10 : cs == kVkScRgb ? kVkRgba16f : kVkBgra8), U(cs), U(1), U(1), U(1), Str("gamescope-bridge")});
@@ -772,6 +867,38 @@ private:
         }
         if (w.dirty) toServer(w.root, wl_surface_interface, "commit", {});
         w.dirty = false;
+    }
+
+    /** The display's shortest refresh cycle. */
+    uint64_t period() const { return refreshNs ? refreshNs : 1000000000ull / 120; }
+
+    /**
+     * Schedules the window's next redraw, one refresh after its last commit, until the next video frame is due: that one
+     * then finds the display free and shows at once. A redraw is a commit of the main surface with nothing new, which
+     * gamescope paints for.
+     */
+    void scheduleRedraw(Window& w) {
+        static const bool off = std::getenv("GAMESCOPE_BRIDGE_NO_KEEPALIVE") != nullptr;
+        w.redrawAt = 0;
+        if (off || !w.mapped || !w.videoShown || !w.videoAt) return;
+        const uint64_t at = std::max(w.videoAt, w.mainAt) + period();
+        const uint64_t gap = std::min<uint64_t>(w.videoGap, 100000000ull);
+        // No frame since long: paused, or the next one is late; the display may idle after a while.
+        if (at > w.videoAt + 500000000ull) return;
+        const bool nearNext = at < w.videoAt + gap && at + period() * 9 / 10 > w.videoAt + gap;
+        w.redrawAt = nearNext ? w.videoAt + gap + period() : at;
+    }
+
+    void redraw(Window& w, uint64_t now) {
+        const Ref main = client(w.mainCid);
+        if (!main) { w.redrawAt = 0; return; }
+        w.mainAt = now;
+        // Not between the app's attach and its commit, which draws by itself.
+        if (!main->surface->attached) {
+            toServer(main->sid, wl_surface_interface, "commit", {});
+            w.redraws++;
+        }
+        scheduleRedraw(w);
     }
 
     void showBlack(Window& w) {
@@ -909,7 +1036,8 @@ private:
                 bySid.erase(it);
                 freeSids.push_back(sid);
                 // The root of a window carries its main surface's id without being it.
-                if (gone->cid && client(gone->cid) == gone) deleteId(gone);
+                if (gone->held) gone->goneWhileHeld = true;
+                else if (gone->cid && client(gone->cid) == gone) deleteId(gone);
                 return;
             }
             // error: object, code, message
@@ -931,6 +1059,7 @@ private:
             });
             if (!known) return;
         }
+        if (o->paced && paced(o, a)) return;
         if (g_tvScale) rescale(o, name, a);
         for (Arg& x : a) {
             if (x.type == 'o' && x.u) {
@@ -952,6 +1081,23 @@ private:
         encode(cout, o->cid, opcode, a);
         // The video shares the root with the main surface, and is on the same outputs.
         if (o->window && is(o, wl_surface_interface) && o->window->videoCid) encode(cout, o->window->videoCid, opcode, a);
+    }
+
+    /**
+     * With variable refresh gamescope answers frame callbacks at once, and an app that draws on each would draw without
+     * end. The main surface's come at most once a refresh. True: [o]'s is told later.
+     */
+    bool paced(const Ref& o, const Args& a) {
+        const uint64_t now = nowNs(), due = std::max(now, frameDoneAt + period());
+        // A display that paces them itself is left alone, its jitter included.
+        if (due <= now + period() / 4 && held.empty()) {
+            frameDoneAt = now;
+            return false;
+        }
+        frameDoneAt = due;
+        o->held = true;
+        held.push_back({due, o, a});
+        return true;
     }
 
     /** Changes the sizes and positions gamescope sends from its pixels to the app's units, at the window's scale. */
@@ -988,7 +1134,8 @@ private:
             take(wl_compositor_interface, compositor, 6);
             take(wl_subcompositor_interface, subcompositor, 1);
             take(wl_shm_interface, shm, 1);
-            take(gamescope_swapchain_factory_v2_interface, factory, 1);
+            if (!factory && a[1].data == gamescope_swapchain_factory_v2_interface.name) timing = a[2].u >= 2;
+            take(gamescope_swapchain_factory_v2_interface, factory, 2);
             take(gamescope_control_interface, control, 2);
         } else if (o->sid == sync && ev("done")) {
             // Twice: the globals, then what they say about themselves.
@@ -1003,6 +1150,11 @@ private:
             if (std::getenv("GAMESCOPE_BRIDGE_FORCE_HDR")) hdrDisplay = true;
             DBG("connected: HDR protocol %s, HDR display %s", factory ? "yes" : "no", hdrDisplay ? "yes" : "no");
             readyToParse = true;
+        } else if (is(o, gamescope_swapchain_interface) && o->surface) {
+            auto u64 = [&](size_t i) { return static_cast<uint64_t>(a[i].u) << 32 | a[i + 1].u; };
+            if (ev("present_timing")) o->surface->stats.presented(u64(0), u64(6));
+            else if (ev("refresh_cycle")) refreshNs = o->surface->stats.refresh = u64(0);
+            else if (ev("timing_properties")) o->surface->stats.vrr = u64(2) == UINT64_MAX;
         } else if (o->sid == control && ev("active_display_info")) {
             hdrDisplay = a[3].u & 2;
         }
@@ -1010,6 +1162,25 @@ private:
 
 public:
     bool synced = false, readyToParse = false;
+
+    /** The earliest time [timers] has something to do; UINT64_MAX: nothing. */
+    uint64_t nextTimer() const {
+        uint64_t at = held.empty() ? UINT64_MAX : held.front().at;
+        for (const auto& w : windows) if (w->redrawAt) at = std::min(at, w->redrawAt);
+        return at;
+    }
+    void timers() {
+        const uint64_t now = nowNs();
+        while (!held.empty() && held.front().at <= now) {
+            const Held h = held.front();
+            held.pop_front();
+            h.callback->held = false;
+            encode(cout, h.callback->cid, 0, h.args);
+            if (h.callback->goneWhileHeld) deleteId(h.callback);
+        }
+        for (const auto& w : windows) if (w->redrawAt && w->redrawAt <= now) redraw(*w, now);
+    }
+
     /** What the app sent before gamescope had answered. */
     bool backlog() {
         if (!readyToParse) return true;
@@ -1098,7 +1269,17 @@ int main(int argc, char** argv) {
         const size_t x = fds.size();
         const bool xUp = g_x && !xcb_connection_has_error(g_x);
         if (xUp) fds.push_back({xcb_get_file_descriptor(g_x), POLLIN, 0});
-        if (poll(fds.data(), fds.size(), -1) < 0 && errno != EINTR) break;
+        uint64_t wake = UINT64_MAX;
+        for (const auto& c : connections) wake = std::min(wake, c->nextTimer());
+        timespec wait{};
+        if (wake != UINT64_MAX) {
+            const uint64_t now = nowNs(), left = wake > now ? wake - now : 0;
+            wait = {static_cast<time_t>(left / 1000000000ull), static_cast<long>(left % 1000000000ull)};
+        }
+        if (ppoll(fds.data(), fds.size(), wake == UINT64_MAX ? nullptr : &wait, nullptr) < 0) {
+            if (errno != EINTR) break;
+            for (pollfd& f : fds) f.revents = 0;
+        }
         if (xUp && fds[x].revents) while (xcb_generic_event_t* e = xcb_poll_for_event(g_x)) std::free(e);
         if (fds[1].revents) {
             signalfd_siginfo si;
@@ -1120,6 +1301,7 @@ int main(int argc, char** argv) {
             if (fds[3 + n * 2].revents & (POLLIN | POLLHUP | POLLERR)) ok = c.fromServer();
             if (ok) ok = c.backlog();
             if (ok && fds[2 + n * 2].revents & (POLLIN | POLLHUP | POLLERR)) ok = c.fromClient();
+            if (ok) c.timers();
             dead[n] = !c.flush() || !ok;
         }
         for (size_t n = connections.size(); n-- > 0;) if (dead[n]) connections.erase(connections.begin() + static_cast<long>(n));
