@@ -217,6 +217,9 @@ struct Window {
     uint32_t root = 0, sub = 0;      // the root wl_surface; the wl_subsurface of the app's main surface
     uint32_t mainCid = 0, videoCid = 0;
     uint32_t black = 0, blackW = 0, blackH = 0;
+    std::vector<uint32_t> waiting;    // subsurfaces put below the main surface while another is the video
+    Description shown;                // what gamescope takes the root's frames for
+    uint32_t swapchain = 0;           // the root's gamescope_swapchain
     bool dirty = false, mapped = false, videoShown = false;
     uint64_t redrawAt = 0;            // when to have it drawn again; 0: not ([Connection::scheduleRedraw])
     uint64_t videoAt = 0, videoGap = 0; // the video's last frame, and the time between its last two
@@ -664,8 +667,17 @@ private:
                 // The root stays; the app's object goes.
                 video->videoCid = 0;
                 video->videoShown = false;
+                video->videoAt = video->redrawAt = 0;
+                // The root's colour space stays the last video's until the next one's first frame says its own.
+                video->shown = s.current;
+                video->swapchain = s.swapchain;
                 showBlack(*video);
                 deleteId(o);
+                while (!video->videoCid && !video->waiting.empty()) {
+                    const Ref next = client(video->waiting.front());
+                    video->waiting.erase(video->waiting.begin());
+                    if (next && next->iface == o->iface && next->surface) becomeVideo(*video, next);
+                }
                 return;
             }
             if (s.swapchain) toServer(s.swapchain, gamescope_swapchain_interface, "destroy", {});
@@ -676,6 +688,7 @@ private:
             }
             forward(o, opcode, a);
             if (w) {
+                if (w->swapchain && !w->videoCid) toServer(w->swapchain, gamescope_swapchain_interface, "destroy", {});
                 toServer(w->root, wl_surface_interface, "destroy", {});
                 if (w->black) toServer(w->black, wl_buffer_interface, "destroy", {});
                 std::erase_if(windows, [&](const auto& p) { return p.get() == w; });
@@ -824,20 +837,31 @@ private:
         if (is(o, wl_subsurface_interface) && req("place_below") && a[0].u == o->parentCid) {
             const Ref parent = client(o->parentCid), video = client(o->w);
             Window* const w = parent && parent->surface ? parent->surface->window : nullptr;
-            if (!w || w->videoCid || !video) return false;
-            // The video draws into the root: its own real surface and subsurface go, their ids staying the app's.
+            if (!w || !video) return false;
+            // Its place is the root's; the subsurface it had goes with its own real surface.
             toServer(o->sid, wl_subsurface_interface, "destroy", {});
-            bySid[o->sid]= anonymous(o->iface);
+            bySid[o->sid] = anonymous(o->iface);
             o->sid = 0;
-            toServer(video->sid, wl_surface_interface, "destroy", {});
-            bySid[video->sid] = anonymous(video->iface);
-            video->sid = w->root;
-            video->surface->videoOf = w;
-            w->videoCid = video->cid;
-            DBG("window: surface %u is the video", video->cid);
+            if (w->videoCid) w->waiting.push_back(video->cid);
+            else becomeVideo(*w, video);
             return true;
         }
         return false;
+    }
+
+    /** The app's surface [video] draws into the root from now on: its own real surface goes. */
+    void becomeVideo(Window& w, const Ref& video) {
+        Surface& s = *video->surface;
+        if (s.swapchain) toServer(s.swapchain, gamescope_swapchain_interface, "destroy", {});
+        toServer(video->sid, wl_surface_interface, "destroy", {});
+        bySid[video->sid] = anonymous(video->iface);
+        video->sid = w.root;
+        s.videoOf = &w;
+        s.current = w.shown;
+        s.swapchain = w.swapchain;
+        if (s.swapchain) bySid[s.swapchain]->surface = video->surface;
+        w.videoCid = video->cid;
+        DBG("window: surface %u is the video", video->cid);
     }
 
     static Ref anonymous(const wl_interface* iface) {
