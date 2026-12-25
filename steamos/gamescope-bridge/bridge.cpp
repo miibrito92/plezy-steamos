@@ -1,22 +1,27 @@
 // gamescope-bridge: runs a Wayland app inside gamescope (Steam Game Mode) with what gamescope's own Wayland server lacks.
 //
-//   gamescope-bridge [--layers] [--fullscreen] -- command [args...]
+//   gamescope-bridge [--layers] [--fullscreen] [--tv-scale] [--steam-window] -- command [args...]
 //
 // It is a proxy between the app and gamescope's Wayland socket (GAMESCOPE_WAYLAND_DISPLAY) that forwards every message
 // and answers these itself:
 //
 //  - wp_color_manager_v1: a surface described as PQ/BT.2020 is told to gamescope through gamescope_swapchain, the
 //    private protocol its Vulkan layer uses, so its buffers are shown as HDR10.
-//  - wp_viewporter: accepted and ignored. Gamescope outputs have scale 1, so a buffer is already its surface's size.
+//  - wp_viewporter: accepted and ignored. To gamescope a buffer is always its surface's size.
 //  - --layers: gamescope ignores subsurfaces below their parent and shows HDR only on a window's main surface. The app's
 //    main surface becomes a subsurface over a root of the bridge's, and the subsurface the app puts below its main
 //    surface (its video) draws into that root instead.
 //  - --fullscreen: the window is always fullscreen (gamescope gives it the output's size only then).
+//  - --tv-scale: the app draws at the scale that makes its window 720 units high (3 on a 4K TV), told through
+//    wp_fractional_scale_v1; gamescope has no scale of its own. Sizes and pointer positions change units on the way.
+//  - --steam-window: an empty X11 window beside the app's. gamescope tells Steam only of X11 windows, by the shortcut
+//    their process was started from; the app's own window still goes first for the screen and the input.
 //
 // Interfaces the bridge doesn't know are not offered to the app. Outside gamescope it only runs the command.
 // GAMESCOPE_BRIDGE_DEBUG=1 logs what it does.
 
 #include <wayland-util.h>
+#include <xcb/xcb.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -48,11 +53,11 @@ extern "C" {
 I(wl_display) I(wl_registry) I(wl_callback) I(wl_compositor) I(wl_subcompositor) I(wl_shm) I(wl_seat) I(wl_output)
 I(wl_data_device_manager) I(wl_surface) I(wl_buffer) I(wl_shm_pool) I(wl_subsurface)
 I(xdg_wm_base) I(zwp_linux_dmabuf_v1) I(wp_presentation) I(zwp_relative_pointer_manager_v1) I(zwp_pointer_constraints_v1)
-I(wp_viewporter) I(wp_color_manager_v1) I(gamescope_swapchain_factory_v2) I(gamescope_swapchain) I(gamescope_control)
+I(wp_viewporter) I(wp_fractional_scale_manager_v1) I(wp_color_manager_v1) I(gamescope_swapchain_factory_v2) I(gamescope_swapchain) I(gamescope_control)
 #undef I
 }
 
-static bool g_debug = false, g_layers = false, g_fullscreen = false;
+static bool g_debug = false, g_layers = false, g_fullscreen = false, g_steamWindow = false, g_tvScale = false;
 static std::string g_upstream;
 
 static void logf(const char* fmt, ...) {
@@ -65,6 +70,26 @@ static void logf(const char* fmt, ...) {
 }
 #define DBG(...) do { if (g_debug) logf(__VA_ARGS__); } while (0)
 
+/** The X11 window that Steam knows the app by (--steam-window), up from the app's first frame to the end. */
+static xcb_connection_t* g_x = nullptr;
+static void openSteamWindow(uint32_t width, uint32_t height) {
+    if (!g_steamWindow || g_x) return;
+    g_x = xcb_connect(nullptr, nullptr);
+    if (xcb_connection_has_error(g_x)) {
+        logf("no X11 display for the Steam window");
+        return;
+    }
+    const xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(g_x)).data;
+    const xcb_window_t w = xcb_generate_id(g_x);
+    const uint32_t black = screen->black_pixel;
+    xcb_create_window(g_x, XCB_COPY_FROM_PARENT, w, screen->root, 0, 0, static_cast<uint16_t>(width), static_cast<uint16_t>(height), 0,
+        XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, XCB_CW_BACK_PIXEL, &black);
+    static const char title[] = "Plezy";
+    xcb_change_property(g_x, XCB_PROP_MODE_REPLACE, w, XCB_ATOM_WM_NAME, XCB_ATOM_STRING, 8, sizeof title - 1, title);
+    xcb_map_window(g_x, w);
+    xcb_flush(g_x);
+}
+
 // Interfaces forwarded between the app and gamescope.
 static const wl_interface* const kForwarded[] = {
     &wl_compositor_interface, &wl_subcompositor_interface, &wl_shm_interface, &wl_seat_interface, &wl_output_interface,
@@ -73,7 +98,7 @@ static const wl_interface* const kForwarded[] = {
 };
 
 // Globals the bridge serves itself.
-constexpr uint32_t kViewporterName = 0xf0000001u, kColorManagerName = 0xf0000002u;
+constexpr uint32_t kViewporterName = 0xf0000001u, kColorManagerName = 0xf0000002u, kScaleName = 0xf0000003u;
 
 // VkColorSpaceKHR / VkFormat values, as gamescope_swapchain takes them.
 constexpr uint32_t kVkSrgb = 0, kVkHdr10Pq = 1000104008u, kVkScRgb = 1000104002u;
@@ -94,6 +119,11 @@ struct Description {
     }
     bool operator==(const Description&) const = default;
 };
+
+/** The app's scale in 120ths (--tv-scale): its units times this are gamescope's pixels. */
+static uint32_t g_scale = 120;
+static uint32_t toPixels(uint32_t v) { return static_cast<uint32_t>((static_cast<int64_t>(static_cast<int32_t>(v)) * g_scale + 60) / 120); }
+static uint32_t toUnits(uint32_t v) { return static_cast<uint32_t>((static_cast<int64_t>(static_cast<int32_t>(v)) * 120 + g_scale / 2) / g_scale); }
 
 struct Window;
 
@@ -487,6 +517,7 @@ private:
             forward(o, opcode, a);
             const Ref r = client(a[0].u);
             toClient(r, "global", {U(kViewporterName), Str("wp_viewporter"), U(1)});
+            if (g_tvScale) toClient(r, "global", {U(kScaleName), Str("wp_fractional_scale_manager_v1"), U(1)});
             if (factory) toClient(r, "global", {U(kColorManagerName), Str("wp_color_manager_v1"), U(1)});
             return;
         }
@@ -510,6 +541,9 @@ private:
             }
             return;
         }
+        if (g_scale != 120 && ((is(o, "xdg_surface") && req("set_window_geometry")) || (is(o, "xdg_toplevel") && (req("set_min_size") || req("set_max_size"))))) {
+            for (Arg& x : a) x.u = toPixels(x.u);
+        }
         if (g_layers && layered(o, opcode, name, a)) return;
         const Ref made = forward(o, opcode, a);
         if (g_fullscreen && is(o, "xdg_surface") && req("get_toplevel")) {
@@ -522,6 +556,10 @@ private:
         const uint32_t name = a[0].u, version = a[2].u, cid = a[3].u;
         if (name == kViewporterName) {
             local(cid, &wp_viewporter_interface, version);
+            return;
+        }
+        if (name == kScaleName) {
+            local(cid, &wp_fractional_scale_manager_v1_interface, version);
             return;
         }
         if (name == kColorManagerName) {
@@ -582,6 +620,10 @@ private:
                 video->videoShown = b != nullptr;
                 if (!b) return; // the commit shows black
             }
+        }
+        if (g_scale != 120 && req("damage")) {
+            a[0].u = a[1].u = 0;
+            a[2].u = a[3].u = INT32_MAX;
         }
         if (video && (req("set_input_region") || req("set_opaque_region"))) return;
         if (req("commit")) {
@@ -722,6 +764,7 @@ private:
         if (s.w && s.h && (!w.mapped || (!w.videoShown && (w.blackW != s.w || w.blackH != s.h)))) {
             makeBlack(w, s.w, s.h);
             w.mapped = true;
+            openSteamWindow(s.w, s.h);
             if (!w.videoShown) {
                 attachBlack(w);
                 w.dirty = true;
@@ -770,6 +813,10 @@ private:
         }
         if (is(o, wp_viewporter_interface)) {
             local(a[0].u, a[0].iface, o->version);
+            return;
+        }
+        if (is(o, wp_fractional_scale_manager_v1_interface)) {
+            toClient(local(a[0].u, a[0].iface, o->version), "preferred_scale", {U(g_scale)});
             return;
         }
         if (is(o, wp_color_manager_v1_interface)) {
@@ -884,6 +931,7 @@ private:
             });
             if (!known) return;
         }
+        if (g_tvScale) rescale(o, name, a);
         for (Arg& x : a) {
             if (x.type == 'o' && x.u) {
                 const auto it = bySid.find(x.u);
@@ -904,6 +952,28 @@ private:
         encode(cout, o->cid, opcode, a);
         // The video shares the root with the main surface, and is on the same outputs.
         if (o->window && is(o, wl_surface_interface) && o->window->videoCid) encode(cout, o->window->videoCid, opcode, a);
+    }
+
+    /** Changes the sizes and positions gamescope sends from its pixels to the app's units, at the window's scale. */
+    void rescale(const Ref& o, const char* name, Args& a) {
+        auto ev = [&](const char* n) { return !std::strcmp(name, n); };
+        if (is(o, "xdg_toplevel") && (ev("configure") || ev("configure_bounds"))) {
+            if (ev("configure") && a[1].u) {
+                // In quarters, so the app's units and gamescope's pixels convert back and forth exactly at common sizes.
+                const uint32_t scale = std::max(120u, (a[1].u * 4 + 360) / 720 * 30);
+                if (scale != g_scale) {
+                    g_scale = scale;
+                    logf("scale %.2f for %ux%u", scale / 120.0, a[0].u, a[1].u);
+                    for (const auto& [cid, x] : byCid) if (is(x, "wp_fractional_scale_v1")) toClient(x, "preferred_scale", {U(scale)});
+                }
+            }
+            a[0].u = toUnits(a[0].u);
+            a[1].u = toUnits(a[1].u);
+        } else if (is(o, "wl_pointer") && (ev("enter") || ev("motion") || ev("axis"))) {
+            for (Arg& x : a) if (x.type == 'f') x.u = toUnits(x.u);
+        } else if (is(o, "wl_touch") && (ev("down") || ev("motion"))) {
+            for (Arg& x : a) if (x.type == 'f') x.u = toUnits(x.u);
+        }
     }
 
     void ownEvent(const Ref& o, const char* name, Args& a) {
@@ -969,8 +1039,10 @@ int main(int argc, char** argv) {
         if (opt == "--") { at++; break; }
         if (opt == "--layers") g_layers = true;
         else if (opt == "--fullscreen") g_fullscreen = true;
+        else if (opt == "--tv-scale") g_tvScale = true;
+        else if (opt == "--steam-window") g_steamWindow = true;
         else {
-            std::fprintf(stderr, "usage: gamescope-bridge [--layers] [--fullscreen] -- command [args...]\n");
+            std::fprintf(stderr, "usage: gamescope-bridge [--layers] [--fullscreen] [--tv-scale] [--steam-window] -- command [args...]\n");
             return 2;
         }
     }
@@ -1023,7 +1095,11 @@ int main(int argc, char** argv) {
             fds.push_back({c->cin.fd, static_cast<short>(POLLIN | (c->cout.pending() ? POLLOUT : 0)), 0});
             fds.push_back({c->sin.fd, static_cast<short>(POLLIN | (c->sout.pending() ? POLLOUT : 0)), 0});
         }
+        const size_t x = fds.size();
+        const bool xUp = g_x && !xcb_connection_has_error(g_x);
+        if (xUp) fds.push_back({xcb_get_file_descriptor(g_x), POLLIN, 0});
         if (poll(fds.data(), fds.size(), -1) < 0 && errno != EINTR) break;
+        if (xUp && fds[x].revents) while (xcb_generic_event_t* e = xcb_poll_for_event(g_x)) std::free(e);
         if (fds[1].revents) {
             signalfd_siginfo si;
             while (read(signals, &si, sizeof si) == sizeof si) {
@@ -1059,5 +1135,6 @@ int main(int argc, char** argv) {
         }
     }
     unlink(path.c_str());
+    if (g_x) xcb_disconnect(g_x);
     return status;
 }

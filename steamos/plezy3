@@ -199,7 +199,7 @@ def game_mode_test(dist: Path) -> None:
         env |= {"XDG_DATA_HOME": f"{d}/data", "XDG_CONFIG_HOME": f"{d}/config", "XDG_CACHE_HOME": f"{d}/cache",
                 "LD_LIBRARY_PATH": str(ROOT / "lib"), "GAMESCOPE_BRIDGE_DEBUG": "1", "GAMESCOPE_BRIDGE_FORCE_HDR": "1"}
         cmd = ["gamescope", "--backend", "headless", "-W", "1920", "-H", "1080", "-r", "60", "--",
-               str(dist / "bin/gamescope-bridge"), "--layers", "--fullscreen", "--",
+               str(dist / "bin/gamescope-bridge"), "--layers", "--fullscreen", "--tv-scale", "--",
                (args / "java.txt").read_text().strip(), f"-Duser.home={d}", f"@{args}/harness.args",
                "com.edde746.plezy.desktop.harness.TestMainKt", "--dev", "--dev-no-audio", "--play", str(TEST_CLIP),
                "--report", f"{d}/report.jsonl", "--engine-set", "hdr=yes", "--exit-after", "20"]
