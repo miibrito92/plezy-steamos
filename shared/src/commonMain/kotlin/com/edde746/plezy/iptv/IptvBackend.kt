@@ -86,15 +86,12 @@ class IptvBackend internal constructor(
     override val backend: BackendKind get() = BackendKind.PLEX
     override val capabilities: ServerCapabilities = ServerCapabilities(liveTv = true, videoTranscoding = false)
     override val authenticationSessionId: Any = Any()
-    override var isOfflineMode: Boolean = false
     override val streamHeaders: Map<String, String> = emptyMap()
     override val marksWatchedOnPlaybackStopped: Boolean get() = false
 
     override fun close() = Unit
 
     override suspend fun checkHealth(): HealthStatus = HealthStatus.ONLINE
-
-    override suspend fun getMachineIdentifier(): String = serverId.value
 
     /** Logos are absolute addresses: drawn as they are. */
     override fun thumbnailUrl(path: String?, width: Int?, height: Int?, cover: Boolean): String = path.orEmpty()
@@ -325,11 +322,10 @@ class IptvBackend internal constructor(
 
         override val favoritePersistenceMode: FavoriteChannelPersistenceMode get() = FavoriteChannelPersistenceMode.SERVER_SLICE
 
-        override suspend fun fetchFavoriteChannels(migrate: Boolean, checkCurrent: (() -> Unit)?): List<FavoriteChannel> =
+        override suspend fun fetchFavoriteChannels(): List<FavoriteChannel> =
             favorites.favorites(favoriteStoreKey)
 
-        override suspend fun setFavoriteChannels(channels: List<FavoriteChannel>, checkCurrent: (() -> Unit)?) {
-            checkCurrent?.invoke()
+        override suspend fun setFavoriteChannels(channels: List<FavoriteChannel>) {
             favorites.replace(favoriteStoreKey, channels)
         }
     }
@@ -365,7 +361,6 @@ class IptvBackend internal constructor(
         override val backgroundPolicy: LiveTvBackgroundPolicy get() = LiveTvBackgroundPolicy.STOP_AND_EXIT
         override val captureBuffer: CaptureBuffer? get() = null
         override val subtitleTracks: List<MediaSubtitleTrack> get() = emptyList()
-        override val canTimeShift: Boolean get() = false
 
         override val variants: List<String> get() = if (channel.urls.size < 2) emptyList() else channel.labels.mapIndexed { i, label -> label.ifEmpty { "${i + 1}" } }
         override val variantIndex: Int get() = index

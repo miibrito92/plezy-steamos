@@ -675,7 +675,7 @@ class LivePlayerSession(
      * opens its channel, and kept as the channel's choice. Not while another switch runs.
      */
     override fun selectVersion(index: Int) {
-        if (closed) return
+        if (closed || leaving) return
         val current = live.session ?: return
         if (index == current.variantIndex || index !in current.variants.indices) return
         val lease = tryAcquire(Transition.SWITCHING) ?: return
@@ -685,29 +685,25 @@ class LivePlayerSession(
             var committed = false
             var session: LiveTvPlaybackSession? = null
             try {
-                session = current.withVariant(index)
-                val url = session?.streamUrlAt()
-                if (session == null || url == null || !owns(lease, Transition.SWITCHING)) {
-                    session?.let { if (it !== current) discard(it) }
-                    return@launch
-                }
-                live.markStreamRestartedAtLiveEdge(session.captureBuffer)
-                openStream(url, session.captureBuffer?.let { live.streamStartEpoch.roundToLong() })
-                if (!owns(lease, Transition.SWITCHING)) {
-                    discard(session)
-                    return@launch
-                }
-                adopt(session, streamOpen = true)
+                val next = current.withVariant(index)
+                session = next
+                val url = next?.streamUrlAt()
+                if (next == null || url == null || !owns(lease, Transition.SWITCHING)) return@launch
+                live.markStreamRestartedAtLiveEdge(next.captureBuffer)
+                mutableInfo.update { it.copy(failure = null) }
+                openStream(url, next.captureBuffer?.let { live.streamStartEpoch.roundToLong() })
+                if (!owns(lease, Transition.SWITCHING)) return@launch
+                adopt(next, streamOpen = true)
                 live.fallbackLevel = 0
                 committed = true
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                session?.let { if (live.session !== it) discard(it) }
                 if (!owns(lease, Transition.SWITCHING)) return@launch
                 Log.e(TAG, failure) { "the stream switch failed" }
                 notice(T.liveTv.channelSwitchFailed(localizedErrorReason(failure)))
             } finally {
+                discardUnadopted(session)
                 finishReplacement(lease, replacement, committed)
                 if (committed) publishWindow()
             }

@@ -99,7 +99,7 @@ class IptvBackendTest {
         val first = b.liveTv.startPlayback(key)!!
         assertEquals("http://provider/live/u/p/10.ts", first.streamUrlAt())
         assertNull(first.streamUrlAt(offsetSeconds = 10))
-        assertFalse(first.canTimeShift)
+        assertNull(first.captureBuffer)
         val second = first.recover(directStream = true, directStreamAudio = true)!!
         assertEquals("http://provider/live/u/p/12.ts", second.streamUrlAt())
         val third = second.recover(directStream = true, directStreamAudio = true)!!
